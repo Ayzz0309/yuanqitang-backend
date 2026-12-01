@@ -2,7 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const crypto = require('crypto');
-const rateLimit = require('express-rate-limit');
+const { createRateLimiters } = require('./rate-limiters');
 const { initializeApp, cert } = require('firebase-admin/app');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 const { createBookingCorrectionService, installBookingCorrectionRoutes } = require('./booking-correction-api');
@@ -72,46 +72,17 @@ try {
   console.error('Firebase Admin 初始化失敗:', error.message);
 }
 
-const registrationLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: '嘗試次數過多，請 15 分鐘後再試' }
-});
-
-const notificationLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 60,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: '通知請求過於頻繁，請稍後再試' }
-});
-
-const adminLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 40,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: '店長管理操作過於頻繁，請稍後再試' }
-});
-
-const couponLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: '優惠券操作過於頻繁，請 15 分鐘後再試' }
-});
-
-const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, max: 40, standardHeaders: true, legacyHeaders: false,
-  message: { error: '登入嘗試次數過多，請稍後再試' }
-});
-const recoveryLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, max: 8, standardHeaders: true, legacyHeaders: false,
-  message: { error: '密碼救援嘗試次數過多，請 15 分鐘後再試' }
-});
+const {
+  loginLimiter,
+  sessionReadLimiter,
+  bookingWriteLimiter,
+  registrationLimiter,
+  recoveryLimiter,
+  adminLimiter,
+  couponLimiter,
+  notificationLimiter,
+  webhookLimiter
+} = createRateLimiters();
 
 const authSessionService = createAuthSessionService({
   db: firestore,
@@ -136,13 +107,7 @@ const bookingWriteService = createBookingWriteService({
   lineService: lineNotificationService,
   authService: authSessionService
 });
-const webhookLimiter = rateLimit({
-  windowMs: 1 * 60 * 1000,
-  max: 120,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Webhook 請求過於頻繁' }
-});
+
 
 const DEFAULT_COUPON_CAMPAIGNS = Object.freeze({
   NEW_MEMBER_BOWL90: {
@@ -486,7 +451,7 @@ async function sendLineMsg(to, text) {
 }
 
 // ── 健康檢查 ──
-app.get('/', (req, res) => res.json({ status: 'ok', service: '元氣堂預約系統後端', version: '2.2.2' }));
+app.get('/', (req, res) => res.json({ status: 'ok', service: '元氣堂預約系統後端', version: '2.2.3' }));
 
 // ── 員工註冊（註冊碼只存在 Render 環境變數）──
 app.post('/api/register/employee', registrationLimiter, async (req, res) => {
@@ -1056,7 +1021,7 @@ app.get('/api/check-groups', async (req, res) => {
 
 installAccountSupportRoutes({
   app, service: accountSupportService,
-  loginLimiter, adminLimiter, recoveryLimiter, registrationLimiter
+  loginLimiter, readLimiter: sessionReadLimiter, adminLimiter, recoveryLimiter, registrationLimiter
 });
 
 installBookingCorrectionRoutes({
@@ -1073,8 +1038,8 @@ installBookingCorrectionRoutes({
 installBookingWriteRoutes({
   app,
   service: bookingWriteService,
-  customerLimiter: notificationLimiter,
-  staffLimiter: notificationLimiter
+  readLimiter: sessionReadLimiter,
+  writeLimiter: bookingWriteLimiter
 });
 
 installLineRoutes({
@@ -1082,6 +1047,7 @@ installLineRoutes({
   lineService: lineNotificationService,
   accountSupportService,
   db: firestore,
+  readLimiter: sessionReadLimiter,
   customerLimiter: notificationLimiter,
   adminLimiter,
   webhookLimiter

@@ -336,9 +336,9 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
   <script src="service-catalog.js?v=2.1.10"></script>
 <script src="booking-correction.js?v=2.1.10"></script>
 <script src="therapist-schedule.js?v=20261128-START"></script>
-<script defer src="booking-correction-ui.js?v=2.2.2"></script>
-<script defer src="account-support-ui.js?v=2.2.2"></script>
-<script defer src="line-ui.js?v=2.2.2"></script>
+<script defer src="booking-correction-ui.js?v=2.2.3"></script>
+<script defer src="account-support-ui.js?v=2.2.3"></script>
+<script defer src="line-ui.js?v=2.2.3"></script>
 <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-app.js";
     import { getFirestore, doc, setDoc, getDoc, collection, getDocs, getDocsFromServer, query, where, onSnapshot, deleteDoc, updateDoc, serverTimestamp, runTransaction } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
@@ -1116,13 +1116,15 @@ async function notifyLine(path,payload){
 async function loadAllData(){
   console.log('載入 Firebase 資料... (', new Date().toLocaleTimeString(), ')');
   try{
+    const loadSnap = (typeof cur!=='undefined'&&cur&&cur.sessionToken&&typeof captureSessionSnapshot==='function') ? captureSessionSnapshot() : null;
     // 預約：全面改走已驗證後端，移除瀏覽器對全店 bookings 的直接讀取
     if(typeof cur!=='undefined'&&cur&&cur.sessionToken){
       const bks = cur.type==='cust' && typeof fetchCustomerBookings==='function'
-        ? await fetchCustomerBookings()
+        ? await fetchCustomerBookings({sessionToken:loadSnap?loadSnap.sessionToken:cur.sessionToken})
         : cur.type==='emp' && typeof fetchStaffBookings==='function'
-          ? await fetchStaffBookings()
+          ? await fetchStaffBookings({sessionToken:loadSnap?loadSnap.sessionToken:cur.sessionToken})
           : [];
+      if(loadSnap&&typeof isSessionSnapshotCurrent==='function'&&!isSessionSnapshotCurrent(loadSnap)) return;
       bookings = bks.map(migrateBookingInMemory).sort((a,b)=>b.id.localeCompare(a.id));
       console.log('透過後端驗證載入預約:', bookings.length, '筆');
     }else{
@@ -1130,7 +1132,8 @@ async function loadAllData(){
     }
     // 員工與客人：有伺服器驗證 Session 時改走 /api/auth/directory，避免前端直接讀取帳密集合
     if(typeof cur!=='undefined'&&cur&&cur.sessionToken&&typeof fetchSessionDirectory==='function'){
-      const dir=await fetchSessionDirectory();
+      const dir=await fetchSessionDirectory('all',{sessionToken:loadSnap?loadSnap.sessionToken:cur.sessionToken});
+      if(loadSnap&&typeof isSessionSnapshotCurrent==='function'&&!isSessionSnapshotCurrent(loadSnap)) return;
       employees=(dir&&Array.isArray(dir.employees)?dir.employees:[]).map(e=>({clockIn:null,clockOut:null,clockLog:[],cases:[],...e}));
       customers=dir&&Array.isArray(dir.customers)?dir.customers:[];
       if(dir&&dir.self&&cur.user&&cur.user.id===dir.self.id)cur.user={...cur.user,...dir.self};
@@ -1323,6 +1326,7 @@ async function loginCust(){
   try{
     const result=await accountSupportRequest('/api/auth/login',{kind:'customer',account,password:pw});
     const sessionToken=result.sessionToken||'';
+    if(typeof bumpAuthSessionEpoch==='function')bumpAuthSessionEpoch();
     cur={type:'cust',sessionToken,user:sessionToken?{...result.account}:{...result.account,pw}};document.getElementById('lc-pw').value='';enterApp();
   }catch(e){showErr('lc-err',e.message||'登入連線失敗，請確認網路後再試');}
   finally{endAction('login_customer');if(btn){btn.disabled=false;btn.textContent='客人登入';}}
@@ -1337,6 +1341,7 @@ async function loginEmp(){
   try{
     const result=await accountSupportRequest('/api/auth/login',{kind:'employee',account:id,password:pw});
     const sessionToken=result.sessionToken||'';
+    if(typeof bumpAuthSessionEpoch==='function')bumpAuthSessionEpoch();
     cur={type:'emp',sessionToken,user:sessionToken?{cases:[],...result.account}:{cases:[],...result.account,pw}};document.getElementById('le-pw').value='';enterApp();
   }catch(e){showErr('le-err',e.message||'登入連線失敗，請確認網路後再試');}
   finally{endAction('login_employee');if(btn){btn.disabled=false;btn.textContent='員工登入';}}
@@ -1369,6 +1374,7 @@ async function regCust(){
   }finally{
     if(regBtn){regBtn.disabled=false;regBtn.textContent='建立客人帳號';}
   }
+  if(typeof bumpAuthSessionEpoch==='function')bumpAuthSessionEpoch();
   cur={type:'cust',sessionToken,user:sessionToken?u:{...u,pw}};
   let promoMsg='',promoError='',welcomeError='';
   if(isNewMembership){
@@ -1415,6 +1421,7 @@ async function regEmp(){
     employees.push(u);
     document.getElementById('re-code').value='';
     document.getElementById('re-pw').value='';
+    if(typeof bumpAuthSessionEpoch==='function')bumpAuthSessionEpoch();
     cur={type:'emp',sessionToken:empSessionToken,user:u};
   }catch(e){
     showErr('re-err',e.message||'帳號建立失敗，請稍後再試');
@@ -1528,9 +1535,12 @@ function enterApp(){
   ld.innerHTML='<div style="font-size:36px;margin-bottom:1rem">⏳</div><div style="font-size:18px;font-weight:700">載入資料中...</div><div style="font-size:13px;margin-top:8px;opacity:0.8">正在從雲端讀取</div>';
   document.body.appendChild(ld);
 
+  const enterSnap = typeof captureSessionSnapshot==='function' ? captureSessionSnapshot() : null;
   function showApp(){
     var fbld = document.getElementById('fb-loading');
     if(fbld) fbld.remove();
+    if(enterSnap&&typeof isSessionSnapshotCurrent==='function'&&!isSessionSnapshotCurrent(enterSnap)) return;
+    if(!cur||!cur.type||!cur.user) return;
     if(cur.type==='cust'){
       document.getElementById('cust-app').classList.remove('hidden');
       document.getElementById('staff-app').classList.add('hidden');
@@ -1559,13 +1569,16 @@ function logout(){
   if(typeof closeForgotModal==='function')closeForgotModal();
   if(typeof closeBookingCorrection==='function')closeBookingCorrection();
   if(typeof closeLineBindModal==='function')closeLineBindModal();
+  const prevToken = cur && cur.sessionToken ? cur.sessionToken : '';
+  if(typeof bumpAuthSessionEpoch==='function')bumpAuthSessionEpoch();
   if(typeof clearLineUiCaches==='function')clearLineUiCaches();
   stopRealtimeSync();
   if(timerLoopId){ clearInterval(timerLoopId); timerLoopId=null; }
   if(timelineRefreshId){ clearInterval(timelineRefreshId); timelineRefreshId=null; }
   timerAlertsShown.clear();
-  if(typeof revokeServerSessionOnLogout==='function')revokeServerSessionOnLogout();
   cur={type:null,user:null,sessionToken:''};
+  bookings=[];customers=[];employees=[];
+  if(prevToken&&typeof revokeServerSessionOnLogout==='function')revokeServerSessionOnLogout(prevToken);
   document.getElementById('auth-screen').classList.remove('hidden');
   document.getElementById('app-header').classList.add('hidden');
   document.getElementById('cust-app').classList.add('hidden');
@@ -2225,6 +2238,7 @@ function swStaffTab(t){
   else staffTab=t;
   renderStaffNav();
   renderStaffContent();
+  if(typeof syncOnStaffTabSwitch==='function') syncOnStaffTabSwitch(staffTab);
 }
 
 function renderStaffContent(){
@@ -4226,6 +4240,6 @@ document.addEventListener('click', function(e){
     <div id="clock-log-body"></div>
   </div>
 </div>
-<footer id="system-version-footer">元氣堂傳統整復推拿 <span>／</span> 系統 v2.2.2 · 介面 2026.12</footer>
+<footer id="system-version-footer">元氣堂傳統整復推拿 <span>／</span> 系統 v2.2.3 · 介面 2026.12</footer>
 </body>
 </html>

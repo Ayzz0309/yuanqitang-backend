@@ -5,9 +5,11 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const express = require('express');
 
 const { createAuthSessionService } = require('../auth-session-service');
+const { createRateLimiters, RATE_LIMIT_CONFIGS } = require('../rate-limiters');
 const { migrateCollection } = require('../migrate-account-credentials');
 const { createLineNotificationService, installLineRoutes, formatTaipeiDateTime } = require('../line-notification-service');
 const { createBookingWriteService, installBookingWriteRoutes } = require('../booking-write-api');
@@ -1096,4 +1098,352 @@ test('Firestore rules block client access to private auth, LINE, and final booki
   const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
   assert.equal(indexHtml.includes("fbGetAll('bookings')"), false, 'index.html must not call fbGetAll(bookings)');
   assert.equal(indexHtml.includes("fbListen('bookings'"), false, 'index.html must not call fbListen(bookings)');
+});
+
+
+class ClockRateLimitStore {
+  constructor(clock, windowMs) {
+    this.clock = clock;
+    this.windowMs = windowMs;
+    this.hits = new Map();
+    this.localKeys = true;
+  }
+  init(options) {
+    if (options && options.windowMs) this.windowMs = options.windowMs;
+  }
+  increment(key) {
+    const now = this.clock();
+    let entry = this.hits.get(key);
+    if (!entry || now >= entry.resetAtMs) {
+      entry = { totalHits: 0, resetAtMs: now + this.windowMs };
+      this.hits.set(key, entry);
+    }
+    entry.totalHits += 1;
+    return { totalHits: entry.totalHits, resetTime: new Date(entry.resetAtMs) };
+  }
+  decrement(key) {
+    const entry = this.hits.get(key);
+    if (entry && entry.totalHits > 0) entry.totalHits -= 1;
+  }
+  resetKey(key) {
+    this.hits.delete(key);
+  }
+}
+
+test('Shared store Wi-Fi: 3 devices syncing continuously for 30 minutes still allow login, accept, start, finish, while preserving login brute-force protection', async t => {
+  const f = buildFixture({ deliveryMode: 'dry_run', allowLegacyActorPassword: false });
+  const stores = new Map();
+  const limiters = createRateLimiters({
+    storeFactory: (name, windowMs) => {
+      const store = new ClockRateLimitStore(f.clock, windowMs);
+      stores.set(name, store);
+      return store;
+    }
+  });
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ verify(req, res, buf) { req.rawBody = Buffer.from(buf); } }));
+  installAccountSupportRoutes({
+    app,
+    service: f.accountSupport,
+    loginLimiter: limiters.loginLimiter,
+    readLimiter: limiters.sessionReadLimiter,
+    adminLimiter: limiters.adminLimiter,
+    recoveryLimiter: limiters.recoveryLimiter,
+    registrationLimiter: limiters.registrationLimiter
+  });
+  installBookingWriteRoutes({
+    app,
+    service: f.bookingWrite,
+    readLimiter: limiters.sessionReadLimiter,
+    writeLimiter: limiters.bookingWriteLimiter
+  });
+  installLineRoutes({
+    app,
+    lineService: f.lineService,
+    accountSupportService: f.accountSupport,
+    db: f.db,
+    readLimiter: limiters.sessionReadLimiter,
+    customerLimiter: limiters.notificationLimiter,
+    adminLimiter: limiters.adminLimiter,
+    webhookLimiter: limiters.webhookLimiter
+  });
+
+  const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const SHARED_WIFI_IP = '203.0.113.10';
+  const post = (p, body = {}, token = '') => fetch(url + p, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Forwarded-For': SHARED_WIFI_IP,
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify(body)
+  });
+
+  // 3 store devices log in behind the same Wi-Fi NAT IP
+  const dev1Login = await (await post('/api/auth/login', { kind: 'employee', account: BOSS.id, password: BOSS.password })).json();
+  const dev2Login = await (await post('/api/auth/login', { kind: 'employee', account: MANAGER.id, password: MANAGER.password })).json();
+  const dev3Login = await (await post('/api/auth/login', { kind: 'employee', account: STAFF.id, password: STAFF.password })).json();
+  assert.ok(dev1Login.sessionToken && dev2Login.sessionToken && dev3Login.sessionToken);
+
+  // Customer creates a pending booking to be accepted & started after 30 minutes of continuous sync
+  const custLogin = await (await post('/api/auth/login', { kind: 'customer', account: '0911111111', password: CUST_A.password })).json();
+  const createRes = await post('/api/bookings/create', {
+    booking: { id: 'B_WIFI_30M', dateKey: '2026-12-08', time: '14:00', bed: 1, therapistId: 'T043', items: [FOOT_ITEM] }
+  }, custLogin.sessionToken);
+  assert.equal(createRes.status, 200);
+
+  // Simulate 30 full minutes of 3 devices syncing every 15 seconds (120 ticks x 3 devices = 360 scoped sync calls)
+  // Device 1: pending tab (/api/bookings/staff-list)
+  // Device 2: accepted tab (/api/bookings/staff-list)
+  // Device 3: customers tab (/api/auth/directory scope=customers)
+  let totalSyncRequests = 0;
+  for (let tick = 0; tick < 120; tick++) {
+    const [r1, r2, r3] = await Promise.all([
+      post('/api/bookings/staff-list', {}, dev1Login.sessionToken),
+      post('/api/bookings/staff-list', {}, dev2Login.sessionToken),
+      post('/api/auth/directory', { scope: 'customers' }, dev3Login.sessionToken)
+    ]);
+    assert.equal(r1.status, 200, `device 1 tick ${tick} should succeed`);
+    assert.equal(r2.status, 200, `device 2 tick ${tick} should succeed`);
+    assert.equal(r3.status, 200, `device 3 tick ${tick} should succeed`);
+    totalSyncRequests += 3;
+    f.setNow(f.clock() + 15 * 1000);
+  }
+  assert.equal(totalSyncRequests, 360);
+  assert.ok([...stores.get('sessionRead').hits.keys()].some(k => k.includes(SHARED_WIFI_IP)), 'all 3 devices shared the same Wi-Fi IP bucket');
+
+  // After 30 minutes of continuous syncing on shared Wi-Fi:
+  // 1) Staff can still log in cleanly
+  const freshLoginResp = await post('/api/auth/login', { kind: 'employee', account: MANAGER.id, password: MANAGER.password });
+  assert.equal(freshLoginResp.status, 200, 'login must still succeed after 30 minutes of 3-device sync');
+  const freshMgr = await freshLoginResp.json();
+  assert.ok(freshMgr.sessionToken);
+
+  // 2) Manager can still accept the booking
+  const acceptResp = await post('/api/bookings/accept', { bookingId: 'B_WIFI_30M', therapistId: 'T043' }, freshMgr.sessionToken);
+  assert.equal(acceptResp.status, 200, 'accept must still succeed after 30 minutes of sync');
+
+  // 3) Therapist can still punch-in (打單) and checkout (切單)
+  const startResp = await post('/api/bookings/start', { bookingId: 'B_WIFI_30M' }, dev3Login.sessionToken);
+  assert.equal(startResp.status, 200, 'start (打單) must still succeed after 30 minutes of sync');
+  const finishResp = await post('/api/bookings/finish', { bookingId: 'B_WIFI_30M' }, dev3Login.sessionToken);
+  assert.equal(finishResp.status, 200, 'finish (切單) must still succeed after 30 minutes of sync');
+
+  // 4) Login brute-force protection stays enforced and isolated from logged-in reads & writes
+  f.setNow(f.clock() + 16 * 60 * 1000); // fresh window
+  for (let i = 0; i < RATE_LIMIT_CONFIGS.login.max; i++) {
+    const attempt = await post('/api/auth/login', { kind: 'employee', account: MANAGER.id, password: 'wrong-password' });
+    assert.equal(attempt.status, 401);
+  }
+  const blockedLogin = await post('/api/auth/login', { kind: 'employee', account: MANAGER.id, password: MANAGER.password });
+  assert.equal(blockedLogin.status, 429, 'login brute-force attempts must still be rate-limited');
+
+  // Even while loginLimiter is at 429, logged-in staff can still read bookings and accept/start new bookings
+  const readWhileLoginBlocked = await post('/api/bookings/staff-list', {}, freshMgr.sessionToken);
+  assert.equal(readWhileLoginBlocked.status, 200);
+  const createWhileLoginBlocked = await post('/api/bookings/create', {
+    booking: { id: 'B_WIFI_ISO', dateKey: '2026-12-08', time: '16:00', bed: 2, therapistId: 'T026', items: [BACK_ITEM] }
+  }, custLogin.sessionToken);
+  assert.equal(createWhileLoginBlocked.status, 200);
+  const acceptWhileLoginBlocked = await post('/api/bookings/accept', { bookingId: 'B_WIFI_ISO', therapistId: 'T026' }, freshMgr.sessionToken);
+  assert.equal(acceptWhileLoginBlocked.status, 200);
+});
+
+test('Frontend sync fetches only current-tab data, prevents overlapping rounds, and discards stale responses after logout or account switch', async () => {
+  const lineUiSource = fs.readFileSync(path.join(__dirname, '..', 'line-ui.js'), 'utf8');
+
+  function makeSyncEnv(fetchImpl) {
+    let renderNavCalls = 0;
+    let renderStaffCalls = 0;
+    let renderMyCalls = 0;
+    let logoutCalls = 0;
+    let alertMessages = [];
+    const scheduledTimeouts = [];
+    const clearedTimeouts = [];
+
+    const context = vm.createContext({
+      LINE_CONFIG: { backendUrl: 'https://example.invalid' },
+      cur: { type: 'emp', sessionToken: 'tok_emp_A', user: { id: 'boss', name: '郭老師', role: 'boss' } },
+      staffTab: 'pending',
+      bookings: [],
+      customers: [],
+      employees: [],
+      bookState: { step: 1, date: null, calY: 2026, calM: 11 },
+      document: { visibilityState: 'visible', getElementById: () => null },
+      AbortController,
+      Date,
+      Set,
+      Map,
+      URLSearchParams,
+      esc: s => String(s == null ? '' : s),
+      migrateBookingInMemory: row => row,
+      renderStaffNav: () => { renderNavCalls += 1; },
+      renderStaffContent: () => { renderStaffCalls += 1; },
+      renderMyBookings: () => { renderMyCalls += 1; },
+      alert: msg => { alertMessages.push(msg); },
+      logout: () => {
+        logoutCalls += 1;
+        context.bumpAuthSessionEpoch();
+        context.cur = { type: null, user: null, sessionToken: '' };
+        context.bookings = [];
+        context.customers = [];
+        context.employees = [];
+      },
+      setTimeout: (fn, ms) => {
+        const handle = { id: scheduledTimeouts.length + 1, fn, ms, cleared: false };
+        scheduledTimeouts.push(handle);
+        return handle;
+      },
+      clearTimeout: handle => {
+        if (handle) { handle.cleared = true; clearedTimeouts.push(handle.id); }
+      },
+      fetch: fetchImpl
+    });
+    vm.runInContext(lineUiSource, context);
+    return {
+      context,
+      scheduledTimeouts,
+      clearedTimeouts,
+      counts: () => ({ renderNavCalls, renderStaffCalls, renderMyCalls, logoutCalls, alertMessages })
+    };
+  }
+
+  // 1. Scoped sync per tab
+  const requested = [];
+  const env1 = makeSyncEnv(async (url, opts) => {
+    const body = JSON.parse(opts.body || '{}');
+    requested.push({ path: url.replace('https://example.invalid', ''), body, auth: opts.headers.Authorization });
+    if (url.endsWith('/api/bookings/staff-list')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, bookings: [{ id: 'B1', status: 'new' }] }) };
+    }
+    if (url.endsWith('/api/auth/directory')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          scope: body.scope || 'all',
+          self: { id: 'boss', name: '郭老師', role: 'boss' },
+          ...(body.scope === 'customers' ? { customers: [{ id: 'CA', name: '王小明' }] } : {}),
+          ...(body.scope === 'employees' ? { employees: [{ id: 'boss', name: '郭老師', role: 'boss' }] } : {})
+        })
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  });
+
+  // pending tab -> ONLY /api/bookings/staff-list
+  env1.context.staffTab = 'pending';
+  await env1.context.pollAuthenticatedDataOnce();
+  assert.deepEqual(requested.map(r => r.path), ['/api/bookings/staff-list']);
+
+  // customers tab -> ONLY /api/auth/directory { scope: 'customers' }
+  requested.length = 0;
+  env1.context.staffTab = 'customers';
+  await env1.context.pollAuthenticatedDataOnce();
+  assert.deepEqual(requested.map(r => [r.path, r.body]), [['/api/auth/directory', { scope: 'customers' }]]);
+
+  // employees tab -> ONLY /api/auth/directory { scope: 'employees' }
+  requested.length = 0;
+  env1.context.staffTab = 'employees';
+  await env1.context.pollAuthenticatedDataOnce();
+  assert.deepEqual(requested.map(r => [r.path, r.body]), [['/api/auth/directory', { scope: 'employees' }]]);
+
+  // manual / schedule / holidays / coupons / linelog -> ZERO polling requests
+  requested.length = 0;
+  for (const idleTab of ['manual', 'schedule', 'holidays', 'coupons', 'linelog']) {
+    env1.context.staffTab = idleTab;
+    const res = await env1.context.pollAuthenticatedDataOnce();
+    assert.equal(res.skipped, 'tab_does_not_poll');
+  }
+  assert.equal(requested.length, 0);
+
+  // 2. Non-overlapping polling & serial setTimeout chaining
+  let resolveRound1;
+  let fetchCount = 0;
+  const env2 = makeSyncEnv(() => {
+    fetchCount += 1;
+    return new Promise(resolve => {
+      resolveRound1 = () => resolve({ ok: true, status: 200, json: async () => ({ ok: true, bookings: [{ id: 'B_R1' }] }) });
+    });
+  });
+
+  env2.context.startAuthenticatedSyncLoop();
+  assert.equal(env2.scheduledTimeouts.length, 1, 'schedules first timeout');
+  const firstTimerPromise = env2.scheduledTimeouts[0].fn();
+  assert.equal(fetchCount, 1);
+  // While round 1 is still pending, next timer is NOT yet scheduled AND manual re-entry is skipped
+  assert.equal(env2.scheduledTimeouts.length, 1, 'next round must NOT be scheduled before round 1 completes');
+  const overlapRes = await env2.context.pollAuthenticatedDataOnce();
+  assert.equal(overlapRes.skipped, 'in_flight');
+  assert.equal(fetchCount, 1);
+
+  resolveRound1();
+  await firstTimerPromise;
+  assert.equal(env2.scheduledTimeouts.length, 2, 'next timeout scheduled only after round 1 completed');
+
+  // 3. Stale response discard after logout AND after account switch
+  let resolveSlowStaffFetch;
+  let signalAborted = false;
+  const env3 = makeSyncEnv((url, opts) => new Promise(resolve => {
+    if (opts && opts.signal) {
+      opts.signal.addEventListener('abort', () => { signalAborted = true; });
+    }
+    resolveSlowStaffFetch = () => resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, bookings: [{ id: 'B_SENSITIVE_OLD_STAFF', name: '其他客人機密' }] })
+    });
+  }));
+
+  const slowRoundAfterLogout = env3.context.pollAuthenticatedDataOnce();
+  env3.context.logout();
+  assert.equal(signalAborted, true, 'logout aborts in-flight sync signal');
+  resolveSlowStaffFetch();
+  const logoutResult = await slowRoundAfterLogout;
+  assert.equal(logoutResult.discarded, true);
+  assert.deepEqual(env3.context.bookings, [], 'stale response must NOT repopulate bookings after logout');
+
+  // Account switch: Staff A starts sync, switches to Customer B before Staff A's response returns
+  let resolveSwitchFetch;
+  const env4 = makeSyncEnv(() => new Promise(resolve => {
+    resolveSwitchFetch = () => resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, bookings: [{ id: 'B_LEAKED_FROM_STAFF_A', custId: 'CA' }] })
+    });
+  }));
+
+  const staffRound = env4.context.pollAuthenticatedDataOnce();
+  env4.context.bumpAuthSessionEpoch();
+  env4.context.cur = { type: 'cust', sessionToken: 'tok_cust_B', user: { id: 'CB', name: '陳小華' } };
+  env4.context.bookings = [{ id: 'B_ONLY_CUST_B', custId: 'CB' }];
+
+  resolveSwitchFetch();
+  const switchResult = await staffRound;
+  assert.equal(switchResult.discarded, true);
+  assert.deepEqual(env4.context.bookings.map(b => b.id), ['B_ONLY_CUST_B'], 'account switch discards stale response from prior account');
+
+  // Stale 401 from old account must NOT log out the newly switched account
+  let resolveStale401;
+  const env5 = makeSyncEnv(() => new Promise(resolve => {
+    resolveStale401 = () => resolve({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: '舊憑證失效' })
+    });
+  }));
+  const stale401Round = env5.context.pollAuthenticatedDataOnce();
+  env5.context.bumpAuthSessionEpoch();
+  env5.context.cur = { type: 'emp', sessionToken: 'tok_emp_B', user: { id: 'manager', name: '櫃檯管理', role: 'manager' } };
+  resolveStale401();
+  const stale401Res = await stale401Round;
+  assert.equal(stale401Res.discarded, true);
+  assert.equal(env5.counts().logoutCalls, 0, 'stale 401 must not log out the new active account');
+  assert.equal(env5.context.cur.user.id, 'manager');
 });

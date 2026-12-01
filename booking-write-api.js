@@ -1008,7 +1008,9 @@ function createBookingWriteService({ db, lineService = null, authService = null,
   };
 }
 
-function installBookingWriteRoutes({ app, service, customerLimiter, staffLimiter }) {
+function installBookingWriteRoutes({ app, service, readLimiter, writeLimiter, customerLimiter, staffLimiter }) {
+  const reads = readLimiter || customerLimiter || staffLimiter;
+  const writes = writeLimiter || staffLimiter || customerLimiter;
   const wrap = fn => async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -1023,18 +1025,18 @@ function installBookingWriteRoutes({ app, service, customerLimiter, staffLimiter
     }
   };
 
-  app.post('/api/bookings/mine', customerLimiter, wrap(service.listCustomerBookings));
-  app.post('/api/bookings/staff-list', staffLimiter, wrap(service.listStaffBookings));
-  app.post('/api/bookings/availability', customerLimiter, wrap(service.getAvailability));
-  app.post('/api/bookings/create', customerLimiter, wrap(service.createCustomerBooking));
-  app.post('/api/bookings/manual', staffLimiter, wrap(service.createManualBooking));
-  app.post('/api/bookings/accept', staffLimiter, wrap(service.acceptBooking));
-  app.post('/api/bookings/edit', staffLimiter, wrap(service.editBooking));
-  app.post('/api/bookings/decline', staffLimiter, wrap(service.declineBooking));
-  app.post('/api/bookings/cancel', customerLimiter, wrap(service.cancelBooking));
-  app.post('/api/bookings/start', staffLimiter, wrap(service.startBooking));
-  app.post('/api/bookings/add-time', staffLimiter, wrap(service.addTimeBooking));
-  app.post('/api/bookings/finish', staffLimiter, wrap(service.finishBooking));
+  app.post('/api/bookings/mine', reads, wrap(service.listCustomerBookings));
+  app.post('/api/bookings/staff-list', reads, wrap(service.listStaffBookings));
+  app.post('/api/bookings/availability', reads, wrap(service.getAvailability));
+  app.post('/api/bookings/create', writes, wrap(service.createCustomerBooking));
+  app.post('/api/bookings/manual', writes, wrap(service.createManualBooking));
+  app.post('/api/bookings/accept', writes, wrap(service.acceptBooking));
+  app.post('/api/bookings/edit', writes, wrap(service.editBooking));
+  app.post('/api/bookings/decline', writes, wrap(service.declineBooking));
+  app.post('/api/bookings/cancel', writes, wrap(service.cancelBooking));
+  app.post('/api/bookings/start', writes, wrap(service.startBooking));
+  app.post('/api/bookings/add-time', writes, wrap(service.addTimeBooking));
+  app.post('/api/bookings/finish', writes, wrap(service.finishBooking));
 }
 
 module.exports = { createBookingWriteService, installBookingWriteRoutes };

@@ -1524,10 +1524,12 @@ function installLineRoutes({
   lineService,
   accountSupportService,
   db,
+  readLimiter,
   customerLimiter,
   adminLimiter,
   webhookLimiter
 }) {
+  const statusReadLimiter = readLimiter || customerLimiter;
   const wrap = fn => async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -1566,7 +1568,7 @@ function installLineRoutes({
     }
   });
 
-  app.post('/api/line/binding/status', customerLimiter, wrap(req => lineService.getBindingStatus(req.body || {}, req)));
+  app.post('/api/line/binding/status', statusReadLimiter, wrap(req => lineService.getBindingStatus(req.body || {}, req)));
   app.post('/api/line/binding/prepare-link', customerLimiter, wrap(req => lineService.prepareAccountLink(req.body || {}, req)));
   app.post('/api/line/binding/preferences', customerLimiter, wrap(req => lineService.updateBindingPreferences(req.body || {}, req)));
   app.post('/api/line/binding/unbind', customerLimiter, wrap(req => lineService.unbindCustomer(req.body || {}, req)));

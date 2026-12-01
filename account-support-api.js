@@ -561,12 +561,35 @@ function createAccountSupportService({ db, managementCode, authService = null, c
     return auth.revokeSession(token);
   }
 
-  async function directory(body, req) {
+  async function directory(body = {}, req) {
     ready();
     const actor = await auth.authenticateAnySession(req, body);
     const selfAccount = publicAccount({ id: actor.id, data: () => actor.data });
     if (actor.kind === 'customer') {
-      return { kind: 'customer', self: selfAccount, employees: [], customers: [selfAccount] };
+      return { kind: 'customer', scope: 'self', self: selfAccount, employees: [], customers: [selfAccount] };
+    }
+    const rawScope = typeof body.scope === 'string' ? body.scope.trim() : 'all';
+    const scope = ['all', 'employees', 'customers', 'self'].includes(rawScope) ? rawScope : 'all';
+    if (scope === 'self') {
+      return { kind: 'employee', scope: 'self', self: selfAccount };
+    }
+    if (scope === 'employees') {
+      const empSnap = await db.collection('employees').get();
+      return {
+        kind: 'employee',
+        scope: 'employees',
+        self: selfAccount,
+        employees: (empSnap.docs || []).map(publicAccount)
+      };
+    }
+    if (scope === 'customers') {
+      const custSnap = await db.collection('customers').get();
+      return {
+        kind: 'employee',
+        scope: 'customers',
+        self: selfAccount,
+        customers: (custSnap.docs || []).map(publicAccount)
+      };
     }
     const [empSnap, custSnap] = await Promise.all([
       db.collection('employees').get(),
@@ -574,6 +597,7 @@ function createAccountSupportService({ db, managementCode, authService = null, c
     ]);
     return {
       kind: 'employee',
+      scope: 'all',
       self: selfAccount,
       employees: (empSnap.docs || []).map(publicAccount),
       customers: (custSnap.docs || []).map(publicAccount)
@@ -595,7 +619,8 @@ function createAccountSupportService({ db, managementCode, authService = null, c
   };
 }
 
-function installAccountSupportRoutes({ app, service, loginLimiter, adminLimiter, recoveryLimiter, registrationLimiter }) {
+function installAccountSupportRoutes({ app, service, loginLimiter, readLimiter, adminLimiter, recoveryLimiter, registrationLimiter }) {
+  const sessionRead = readLimiter || loginLimiter;
   const regLim = registrationLimiter || loginLimiter;
   const route = (action, successStatus = 200) => async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -603,9 +628,9 @@ function installAccountSupportRoutes({ app, service, loginLimiter, adminLimiter,
     catch (error) { res.status(error.status || 500).json({ error: error.publicMessage || '帳號服務暫時無法使用，請稍後再試', code: error.status ? (error.code || error.message) : 'ACCOUNT_SERVICE_FAILED' }); }
   };
   app.post('/api/auth/login', loginLimiter, route(service.login));
-  app.post('/api/auth/me', loginLimiter, route(service.me));
-  app.post('/api/auth/logout', loginLimiter, route(service.logout));
-  app.post('/api/auth/directory', loginLimiter, route(service.directory));
+  app.post('/api/auth/me', sessionRead, route(service.me));
+  app.post('/api/auth/logout', sessionRead, route(service.logout));
+  app.post('/api/auth/directory', sessionRead, route(service.directory));
   app.post('/api/register/customer', regLim, route(service.registerCustomer, 201));
   app.post('/api/admin/claim-legacy-customer', adminLimiter, route(service.claimLegacyCustomer));
   app.post('/api/admin/link-customer-history', adminLimiter, route(service.linkCustomerHistory));

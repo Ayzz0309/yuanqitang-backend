@@ -7,7 +7,11 @@ let bossLineStatusCache = null;
 let bossLineRecoveryCodeCache = '';
 let customerAvailabilityByDate = {};
 const customerAvailabilityInFlight = new Set();
+let authSessionEpoch = 0;
 let authenticatedSyncTimer = null;
+let authenticatedSyncActive = false;
+let authenticatedSyncInFlight = false;
+let activeSyncAbortController = null;
 
 (function captureLineUrlParams() {
   if (typeof window === 'undefined' || !window.location) return;
@@ -32,16 +36,55 @@ let authenticatedSyncTimer = null;
   }
 })();
 
-async function lineApiRequest(path, payload) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (typeof cur !== 'undefined' && cur && cur.sessionToken) {
-    headers['Authorization'] = 'Bearer ' + cur.sessionToken;
+function captureSessionSnapshot() {
+  const activeCur = typeof cur !== 'undefined' ? cur : null;
+  return {
+    epoch: authSessionEpoch,
+    type: activeCur ? activeCur.type : null,
+    userId: activeCur && activeCur.user ? activeCur.user.id : null,
+    sessionToken: activeCur ? (activeCur.sessionToken || '') : ''
+  };
+}
+
+function isSessionSnapshotCurrent(snap) {
+  if (!snap || snap.epoch !== authSessionEpoch) return false;
+  const activeCur = typeof cur !== 'undefined' ? cur : null;
+  if (!activeCur || !activeCur.type || !activeCur.user) return false;
+  return activeCur.type === snap.type
+    && activeCur.user.id === snap.userId
+    && (activeCur.sessionToken || '') === snap.sessionToken;
+}
+
+function bumpAuthSessionEpoch() {
+  authSessionEpoch += 1;
+  stopAuthenticatedSyncLoop();
+  if (activeSyncAbortController) {
+    try { activeSyncAbortController.abort(); } catch (e) {}
+    activeSyncAbortController = null;
   }
-  const response = await fetch(LINE_CONFIG.backendUrl + path, {
+  authenticatedSyncInFlight = false;
+  customerAvailabilityByDate = {};
+  customerAvailabilityInFlight.clear();
+  return authSessionEpoch;
+}
+
+async function lineApiRequest(path, payload, options = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = options && typeof options.sessionToken === 'string'
+    ? options.sessionToken
+    : (typeof cur !== 'undefined' && cur && cur.sessionToken ? cur.sessionToken : '');
+  if (token) {
+    headers['Authorization'] = 'Bearer ' + token;
+  }
+  const fetchOpts = {
     method: 'POST',
     headers,
     body: JSON.stringify(payload || {})
-  });
+  };
+  if (options && options.signal) {
+    fetchOpts.signal = options.signal;
+  }
+  const response = await fetch(LINE_CONFIG.backendUrl + path, fetchOpts);
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
     const fallback = response.status === 404 && !result.code && !result.error
@@ -62,42 +105,49 @@ function lineCurrentActor() {
   return { id: cur.user.id, password: cur.user.pw || '' };
 }
 
-async function fetchSessionDirectory() {
+async function fetchSessionDirectory(scope = 'all', options = {}) {
   if (typeof cur === 'undefined' || !cur || !cur.sessionToken) return null;
-  return lineApiRequest('/api/auth/directory', {});
+  const payload = scope && scope !== 'all' ? { scope } : {};
+  return lineApiRequest('/api/auth/directory', payload, options);
 }
 
-async function revokeServerSessionOnLogout() {
-  if (typeof cur === 'undefined' || !cur || !cur.sessionToken) return;
+async function revokeServerSessionOnLogout(explicitToken) {
+  const token = explicitToken || (typeof cur !== 'undefined' && cur && cur.sessionToken ? cur.sessionToken : '');
+  if (!token) return;
   try {
-    await lineApiRequest('/api/auth/logout', {});
+    await lineApiRequest('/api/auth/logout', {}, { sessionToken: token });
   } catch (e) {
     // Ignore logout revocation errors
   }
 }
 
-async function verifyActiveServerSession() {
-  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || !cur.user) return;
+async function verifyActiveServerSession(options = {}) {
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || !cur.user) return null;
+  const snap = captureSessionSnapshot();
   try {
-    const res = await lineApiRequest('/api/auth/me', {});
+    const res = await lineApiRequest('/api/auth/me', {}, { ...options, sessionToken: snap.sessionToken });
+    if (!isSessionSnapshotCurrent(snap)) return null;
     if (res && res.account) {
       cur.user = { ...cur.user, ...res.account };
     }
+    return res;
   } catch (e) {
+    if (!isSessionSnapshotCurrent(snap) || (e && e.name === 'AbortError')) return null;
     if (e && e.status === 401 && typeof logout === 'function') {
       alert(e.message || '登入狀態已失效或密碼已變更，請重新登入。');
       logout();
     }
+    return null;
   }
 }
 
-async function fetchCustomerBookings() {
-  const res = await lineApiRequest('/api/bookings/mine', {});
+async function fetchCustomerBookings(options = {}) {
+  const res = await lineApiRequest('/api/bookings/mine', {}, options);
   return Array.isArray(res && res.bookings) ? res.bookings : [];
 }
 
-async function fetchStaffBookings() {
-  const res = await lineApiRequest('/api/bookings/staff-list', {});
+async function fetchStaffBookings(options = {}) {
+  const res = await lineApiRequest('/api/bookings/staff-list', {}, options);
   return Array.isArray(res && res.bookings) ? res.bookings : [];
 }
 
@@ -108,7 +158,9 @@ async function fetchBookingAvailability(dateKey, options = {}) {
   if (!options.force && cached && Date.now() - cached.fetchedAt < 30000) {
     return cached;
   }
-  const res = await lineApiRequest('/api/bookings/availability', { dateKey });
+  const snap = captureSessionSnapshot();
+  const res = await lineApiRequest('/api/bookings/availability', { dateKey }, { ...options, sessionToken: snap.sessionToken });
+  if (!isSessionSnapshotCurrent(snap)) return null;
   const entry = {
     dateKey: res.dateKey || dateKey,
     bedBuffer: Number.isFinite(Number(res.bedBuffer)) ? Number(res.bedBuffer) : 10,
@@ -134,8 +186,10 @@ function ensureCustomerAvailability(dateKey) {
   const cached = customerAvailabilityByDate[dateKey];
   if (cached && Date.now() - cached.fetchedAt < 30000) return;
   if (customerAvailabilityInFlight.has(dateKey)) return;
+  const snap = captureSessionSnapshot();
   customerAvailabilityInFlight.add(dateKey);
-  fetchBookingAvailability(dateKey, { force: true }).then(() => {
+  fetchBookingAvailability(dateKey, { force: true }).then(entry => {
+    if (!entry || !isSessionSnapshotCurrent(snap)) return;
     if (typeof bookState === 'undefined' || !bookState) return;
     if (String(bookState.step) === '2' && typeof renderTimes === 'function') renderTimes();
     if (String(bookState.step) === '2c' && typeof renderBeds === 'function') renderBeds();
@@ -170,71 +224,201 @@ function customerAvailabilityBusyStaff(candidate) {
   return entry.staffSlots.some(slot => slot.therapistId === candidate.therapistId && win.start < Number(slot.endMs) && Number(slot.startMs) < win.end);
 }
 
-async function refreshCustomerBookingsAndRender() {
-  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || cur.type !== 'cust') return;
+async function refreshCustomerBookingsAndRender(options = {}) {
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || cur.type !== 'cust') return null;
+  const snap = captureSessionSnapshot();
   try {
-    const mine = await fetchCustomerBookings();
+    const mine = await fetchCustomerBookings({ ...options, sessionToken: snap.sessionToken });
+    if (!isSessionSnapshotCurrent(snap)) return { discarded: true };
     if (typeof bookings !== 'undefined' && typeof migrateBookingInMemory === 'function') {
       bookings = mine.map(migrateBookingInMemory).sort((a, b) => String(b.id || '').localeCompare(String(a.id || '')));
     }
     if (typeof renderMyBookings === 'function') renderMyBookings();
+    return { updated: true, count: mine.length };
   } catch (e) {
+    if (!isSessionSnapshotCurrent(snap) || (e && e.name === 'AbortError')) return { discarded: true };
     if (e && e.status === 401 && typeof logout === 'function') {
       alert(e.message || '登入狀態已失效，請重新登入。');
       logout();
     }
+    return { error: true };
   }
 }
 
-async function pollAuthenticatedDataOnce() {
-  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || !cur.user) return;
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+const STAFF_BOOKING_SYNC_TABS = new Set(['pending', 'accepted', 'today', 'timeline', 'liveboard', 'stats']);
+
+function planAuthenticatedSync(overrideTab) {
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || !cur.user) {
+    return { kind: 'none', reason: 'no_session' };
+  }
+  if (cur.type === 'emp') {
+    const tab = overrideTab || (typeof staffTab !== 'undefined' ? staffTab : 'pending');
+    if (STAFF_BOOKING_SYNC_TABS.has(tab)) {
+      return { kind: 'emp_bookings', tab };
+    }
+    if (tab === 'customers') {
+      return { kind: 'emp_directory', scope: 'customers', tab };
+    }
+    if (tab === 'employees') {
+      return { kind: 'emp_directory', scope: 'employees', tab };
+    }
+    // manual、schedule、holidays、coupons、linelog 不在背景重抓全店預約或名單，避免表單輸入被重置與浪費額度
+    return { kind: 'none', tab, reason: 'tab_does_not_poll' };
+  }
+  if (cur.type === 'cust') {
+    const historyEl = typeof document !== 'undefined' ? document.getElementById('cust-history') : null;
+    if (historyEl && !historyEl.classList.contains('hidden')) {
+      return { kind: 'cust_bookings' };
+    }
+    if (typeof bookState !== 'undefined' && bookState && bookState.date && ['2', '2c', '2b'].includes(String(bookState.step)) && typeof formatDateKey === 'function') {
+      const dateKey = formatDateKey(bookState.calY, bookState.calM + 1, bookState.date);
+      if (dateKey) return { kind: 'cust_availability', dateKey };
+    }
+    return { kind: 'cust_session' };
+  }
+  return { kind: 'none', reason: 'unknown_role' };
+}
+
+async function pollAuthenticatedDataOnce(options = {}) {
+  if (authenticatedSyncInFlight) return { skipped: 'in_flight' };
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || !cur.user) return { skipped: 'no_session' };
+  if (!options.ignoreVisibility && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    return { skipped: 'hidden' };
+  }
+
+  const plan = planAuthenticatedSync(options.tab);
+  if (plan.kind === 'none') {
+    return { skipped: plan.reason || 'noop', tab: plan.tab };
+  }
+
+  const snap = captureSessionSnapshot();
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  activeSyncAbortController = controller;
+  authenticatedSyncInFlight = true;
+
   try {
-    if (cur.type === 'emp') {
-      const [bks, dir] = await Promise.all([fetchStaffBookings(), fetchSessionDirectory()]);
+    const reqOpts = { sessionToken: snap.sessionToken, signal: controller ? controller.signal : undefined };
+    if (plan.kind === 'emp_bookings') {
+      const bks = await fetchStaffBookings(reqOpts);
+      if (!isSessionSnapshotCurrent(snap)) return { discarded: true };
       if (typeof bookings !== 'undefined' && typeof migrateBookingInMemory === 'function') {
         bookings = bks.map(migrateBookingInMemory).sort((a, b) => String(b.id || '').localeCompare(String(a.id || '')));
       }
-      if (dir) {
-        if (typeof employees !== 'undefined' && Array.isArray(dir.employees)) {
-          employees = dir.employees.map(e => ({ clockIn: null, clockOut: null, clockLog: [], cases: [], ...e }));
-        }
-        if (typeof customers !== 'undefined' && Array.isArray(dir.customers)) {
-          customers = dir.customers;
-        }
-        if (dir.self && cur.user.id === dir.self.id) cur.user = { ...cur.user, ...dir.self };
-      }
       if (typeof renderStaffNav === 'function') renderStaffNav();
-      if (typeof staffTab !== 'undefined' && ['pending', 'accepted', 'today', 'timeline', 'stats', 'customers', 'coupons', 'employees', 'liveboard'].includes(staffTab) && typeof renderStaffContent === 'function') {
+      const activeTab = typeof staffTab !== 'undefined' ? staffTab : plan.tab;
+      if (STAFF_BOOKING_SYNC_TABS.has(activeTab) && typeof renderStaffContent === 'function') {
         renderStaffContent();
       }
-    } else if (cur.type === 'cust') {
-      await verifyActiveServerSession();
-      const historyEl = typeof document !== 'undefined' ? document.getElementById('cust-history') : null;
-      if (historyEl && !historyEl.classList.contains('hidden')) {
-        await refreshCustomerBookingsAndRender();
-      }
+      return { updated: 'emp_bookings', tab: activeTab };
     }
+    if (plan.kind === 'emp_directory') {
+      const dir = await fetchSessionDirectory(plan.scope, reqOpts);
+      if (!isSessionSnapshotCurrent(snap)) return { discarded: true };
+      if (dir) {
+        if (plan.scope === 'employees' && typeof employees !== 'undefined' && Array.isArray(dir.employees)) {
+          employees = dir.employees.map(e => ({ clockIn: null, clockOut: null, clockLog: [], cases: [], ...e }));
+        }
+        if (plan.scope === 'customers' && typeof customers !== 'undefined' && Array.isArray(dir.customers)) {
+          customers = dir.customers;
+        }
+        if (dir.self && cur.user && cur.user.id === dir.self.id) {
+          cur.user = { ...cur.user, ...dir.self };
+        }
+      }
+      const activeTab = typeof staffTab !== 'undefined' ? staffTab : plan.tab;
+      if ((activeTab === 'customers' && plan.scope === 'customers') || (activeTab === 'employees' && plan.scope === 'employees')) {
+        if (typeof renderStaffContent === 'function') renderStaffContent();
+      }
+      return { updated: 'emp_directory', scope: plan.scope, tab: activeTab };
+    }
+    if (plan.kind === 'cust_bookings') {
+      return await refreshCustomerBookingsAndRender(reqOpts);
+    }
+    if (plan.kind === 'cust_availability') {
+      const entry = await fetchBookingAvailability(plan.dateKey, { ...reqOpts, force: true });
+      if (!entry || !isSessionSnapshotCurrent(snap)) return { discarded: true };
+      if (typeof bookState !== 'undefined' && bookState) {
+        if (String(bookState.step) === '2' && typeof renderTimes === 'function') renderTimes();
+        if (String(bookState.step) === '2c' && typeof renderBeds === 'function') renderBeds();
+        if (String(bookState.step) === '2b' && typeof renderTherapists === 'function') renderTherapists();
+      }
+      return { updated: 'cust_availability', dateKey: plan.dateKey };
+    }
+    if (plan.kind === 'cust_session') {
+      const me = await verifyActiveServerSession(reqOpts);
+      if (!isSessionSnapshotCurrent(snap)) return { discarded: true };
+      return { updated: me ? 'cust_session' : 'none' };
+    }
+    return { skipped: 'noop' };
   } catch (e) {
+    if (!isSessionSnapshotCurrent(snap) || (e && e.name === 'AbortError')) {
+      return { discarded: true };
+    }
     if (e && e.status === 401 && typeof logout === 'function') {
       alert(e.message || '登入狀態已失效，請重新登入。');
       logout();
     }
+    return { error: true };
+  } finally {
+    if (activeSyncAbortController === controller) {
+      activeSyncAbortController = null;
+    }
+    if (snap.epoch === authSessionEpoch) {
+      authenticatedSyncInFlight = false;
+    }
   }
 }
 
+async function syncOnStaffTabSwitch(tab) {
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || cur.type !== 'emp') return;
+  if (tab === 'manual') {
+    const snap = captureSessionSnapshot();
+    try {
+      const dir = await fetchSessionDirectory('customers', { sessionToken: snap.sessionToken });
+      if (!isSessionSnapshotCurrent(snap) || !dir || !Array.isArray(dir.customers)) return;
+      if (typeof customers !== 'undefined') customers = dir.customers;
+      // 僅更新下拉選單選項，不重繪整張手動預約表單，避免清除輸入中欄位
+      const sel = typeof document !== 'undefined' ? document.getElementById('mb-member-id') : null;
+      if (sel && typeof staffTab !== 'undefined' && staffTab === 'manual') {
+        const selectedVal = sel.value;
+        sel.innerHTML = '<option value="">現場客／不指定會員帳號（不自動發 LINE）</option>'
+          + dir.customers.filter(c => c && (c.hasLoginAccount || c.pw)).map(c =>
+            '<option value="' + esc(c.id) + '">' + esc(c.name) + '（' + esc(c.phone || c.id) + '）' + (c.lineBound ? '・已綁LINE' : '') + '</option>'
+          ).join('');
+        sel.value = selectedVal;
+      }
+    } catch (e) {}
+    return;
+  }
+  await pollAuthenticatedDataOnce({ tab, ignoreVisibility: true });
+}
+
 function stopAuthenticatedSyncLoop() {
+  authenticatedSyncActive = false;
   if (authenticatedSyncTimer) {
-    clearInterval(authenticatedSyncTimer);
+    clearTimeout(authenticatedSyncTimer);
     authenticatedSyncTimer = null;
   }
+}
+
+function scheduleNextAuthenticatedSync(loopEpoch) {
+  if (!authenticatedSyncActive || loopEpoch !== authSessionEpoch) return;
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken) return;
+  const intervalMs = cur.type === 'emp' ? 15000 : 30000;
+  authenticatedSyncTimer = setTimeout(async () => {
+    authenticatedSyncTimer = null;
+    if (!authenticatedSyncActive || loopEpoch !== authSessionEpoch) return;
+    await pollAuthenticatedDataOnce();
+    scheduleNextAuthenticatedSync(loopEpoch);
+  }, intervalMs);
 }
 
 function startAuthenticatedSyncLoop() {
   stopAuthenticatedSyncLoop();
   if (typeof cur === 'undefined' || !cur || !cur.sessionToken) return;
-  const intervalMs = cur.type === 'emp' ? 15000 : 30000;
-  authenticatedSyncTimer = setInterval(pollAuthenticatedDataOnce, intervalMs);
+  authenticatedSyncActive = true;
+  const loopEpoch = authSessionEpoch;
+  scheduleNextAuthenticatedSync(loopEpoch);
 }
 
 function lineJobStatusLabel(status) {
@@ -278,17 +462,20 @@ function formatIsoTaipei(iso) {
 
 async function refreshCustomerLineStatus() {
   if (!cur || cur.type !== 'cust' || !cur.user || (!cur.sessionToken && !cur.user.pw)) return null;
+  const snap = captureSessionSnapshot();
   try {
     const res = await lineApiRequest('/api/line/binding/status', cur.sessionToken ? {
       customerId: cur.user.id
     } : {
       customerId: cur.user.id,
       password: cur.user.pw
-    });
+    }, { sessionToken: snap.sessionToken });
+    if (!isSessionSnapshotCurrent(snap)) return null;
     customerLineStatusCache = res;
     renderCustomerLineCard();
     return res;
   } catch (e) {
+    if (!isSessionSnapshotCurrent(snap)) return null;
     renderCustomerLineCard(e.message || '無法載入 LINE 綁定狀態');
     return null;
   }
