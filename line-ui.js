@@ -1,0 +1,502 @@
+'use strict';
+
+let pendingLineBindHandoff = null;
+let pendingDeepLinkView = null;
+let customerLineStatusCache = null;
+let bossLineStatusCache = null;
+let bossLineRecoveryCodeCache = '';
+
+(function captureLineUrlParams() {
+  if (typeof window === 'undefined' || !window.location) return;
+  try {
+    const params = new URLSearchParams(window.location.search || '');
+    const bindToken = params.get('lineBind');
+    const view = params.get('view');
+    if (bindToken) {
+      pendingLineBindHandoff = bindToken;
+      params.delete('lineBind');
+    }
+    if (view === 'my-bookings') {
+      pendingDeepLinkView = 'my-bookings';
+    }
+    if (bindToken && window.history && typeof window.history.replaceState === 'function') {
+      const qs = params.toString();
+      const cleanUrl = window.location.pathname + (qs ? '?' + qs : '') + (window.location.hash || '');
+      window.history.replaceState({}, document.title, cleanUrl);
+    }
+  } catch (e) {
+    // Ignore URL parsing errors in non-browser contexts
+  }
+})();
+
+async function lineApiRequest(path, payload) {
+  const response = await fetch(LINE_CONFIG.backendUrl + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const fallback = response.status === 404 && !result.code && !result.error
+      ? 'LINE 與預約後端尚未更新，請先部署新版後端'
+      : (result.error || '連線失敗，請稍後再試');
+    const err = new Error(fallback);
+    err.status = response.status;
+    err.code = result.code || '';
+    err.publicMessage = fallback;
+    throw err;
+  }
+  return result;
+}
+
+function lineCurrentActor() {
+  if (!cur || !cur.user) return null;
+  return { id: cur.user.id, password: cur.user.pw || '' };
+}
+
+function lineJobStatusLabel(status) {
+  const map = {
+    pending: '等待派送',
+    processing: '處理中',
+    accepted_by_line: 'LINE 已受理',
+    dry_run_logged: '模擬記錄（dry_run）',
+    skipped: '已略過',
+    failed: '失敗',
+    cancelled: '已撤銷'
+  };
+  return map[status] || status || '未知';
+}
+
+function lineEventTypeLabel(eventType) {
+  const map = {
+    booking_created: '新預約待確認',
+    booking_confirmed: '預約已確認',
+    booking_rescheduled: '改期／更換項目',
+    booking_cancelled: '預約取消',
+    booking_declined: '預約婉拒',
+    booking_reminder: '到店前提醒',
+    admin_test: '店長試送測試'
+  };
+  return map[eventType] || eventType || '';
+}
+
+function lineDeliveryModeLabel(mode) {
+  if (mode === 'live') return '正式推播（live）';
+  if (mode === 'allowlist') return '測試名單（allowlist）';
+  return '模擬模式（dry_run）';
+}
+
+function formatIsoTaipei(iso) {
+  if (!iso) return '尚無紀錄';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return String(iso);
+  return dt.toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false });
+}
+
+async function refreshCustomerLineStatus() {
+  if (!cur || cur.type !== 'cust' || !cur.user || !cur.user.pw) return null;
+  try {
+    const res = await lineApiRequest('/api/line/binding/status', {
+      customerId: cur.user.id,
+      password: cur.user.pw
+    });
+    customerLineStatusCache = res;
+    renderCustomerLineCard();
+    return res;
+  } catch (e) {
+    renderCustomerLineCard(e.message || '無法載入 LINE 綁定狀態');
+    return null;
+  }
+}
+
+function renderCustomerLineCard(errorMsg) {
+  const host = document.getElementById('cust-line-card');
+  if (!host) return;
+  if (!cur || cur.type !== 'cust' || !cur.user) {
+    host.innerHTML = '';
+    return;
+  }
+  const st = customerLineStatusCache;
+  if (!st && !errorMsg) {
+    host.innerHTML = '<div style="margin:0 .9rem 1rem;background:#fff;border:1px solid var(--border);border-radius:14px;padding:1rem;font-size:12px;color:var(--text3)">正在讀取 LINE 通知綁定狀態…</div>';
+    return;
+  }
+  if (errorMsg && !st) {
+    host.innerHTML = '<div style="margin:0 .9rem 1rem;background:#fff;border:1px solid var(--border);border-radius:14px;padding:1rem;font-size:12px;color:var(--text2)">LINE 通知狀態暫時無法讀取：' + esc(errorMsg) + '</div>';
+    return;
+  }
+  const bound = !!(st && st.bound);
+  const blocked = bound && st.followStatus === 'unfollowed';
+  const badge = !bound
+    ? '<span style="background:#f5f5f5;color:var(--text3);border-radius:20px;padding:2px 9px;font-size:11px;font-weight:700">尚未綁定</span>'
+    : blocked
+      ? '<span style="background:#fff5f5;color:var(--red);border-radius:20px;padding:2px 9px;font-size:11px;font-weight:700">已封鎖官方帳號</span>'
+      : '<span style="background:#edf9f0;color:var(--green);border-radius:20px;padding:2px 9px;font-size:11px;font-weight:700">已綁定通知</span>';
+
+  const addFriendBtn = st && st.addFriendUrl
+    ? '<a href="' + esc(st.addFriendUrl) + '" target="_blank" rel="noopener noreferrer" class="sbtn" style="display:block;text-align:center;text-decoration:none;margin-top:8px">加入元氣堂 LINE 官方帳號</a>'
+    : '';
+
+  let bodyHtml = '';
+  if (!bound) {
+    bodyHtml = '<div style="font-size:12px;color:var(--text2);line-height:1.75;margin-top:8px">'
+      + '綁定後即可在 LINE 收到預約確認、改期、取消與到店前提醒；未綁定仍可正常使用線上預約。<br>'
+      + '<strong>綁定方式：</strong>加入元氣堂 LINE 官方帳號後，在私訊中輸入「<strong>綁定會員</strong>」，點擊回覆連結即可完成本人驗證綁定。'
+      + '</div>' + addFriendBtn;
+  } else {
+    bodyHtml = '<div style="font-size:12px;color:var(--text2);line-height:1.8;margin-top:8px">'
+      + '綁定時間：' + esc(formatIsoTaipei(st.boundAt)) + '<br>'
+      + (blocked ? '<span style="color:var(--red)">偵測到您已封鎖官方帳號，解除封鎖後系統會重新核對通知設定。</span><br>' : '')
+      + '</div>'
+      + '<div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;font-size:12px">'
+      + '<label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" ' + (st.notifyEnabled ? 'checked' : '') + ' onchange="updateCustomerLinePref(\'notifyEnabled\', this.checked)"> 接收預約狀態通知（確認、改期、取消）</label>'
+      + '<label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" ' + (st.reminderEnabled ? 'checked' : '') + ' onchange="updateCustomerLinePref(\'reminderEnabled\', this.checked)"> 接收預約到店前提醒</label>'
+      + '</div>'
+      + '<div style="margin-top:10px;display:flex;gap:8px">'
+      + '<button type="button" class="sbtn" style="margin:0;color:var(--red);border-color:#e8b0b0" onclick="unbindCustomerLine()">解除 LINE 綁定</button>'
+      + '</div>';
+  }
+
+  host.innerHTML = '<div style="margin:0 .9rem 1rem;background:#fff;border:1.5px solid ' + (bound && !blocked ? '#06c755' : 'var(--border)') + ';border-radius:14px;padding:1rem">'
+    + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">'
+    + '<div style="font-size:14px;font-weight:700;color:var(--text)">LINE 個人預約通知</div>'
+    + badge
+    + '</div>'
+    + bodyHtml
+    + '</div>';
+}
+
+async function updateCustomerLinePref(field, checked) {
+  if (!cur || cur.type !== 'cust' || !cur.user) return;
+  try {
+    const payload = { customerId: cur.user.id, password: cur.user.pw };
+    payload[field] = !!checked;
+    const res = await lineApiRequest('/api/line/binding/preferences', payload);
+    if (customerLineStatusCache) {
+      customerLineStatusCache.notifyEnabled = res.notifyEnabled;
+      customerLineStatusCache.reminderEnabled = res.reminderEnabled;
+    }
+    renderCustomerLineCard();
+    toast('LINE 通知偏好已更新', 'sys', '通知設定');
+  } catch (e) {
+    alert(e.message || '通知偏好更新失敗');
+    refreshCustomerLineStatus();
+  }
+}
+
+async function unbindCustomerLine() {
+  if (!cur || cur.type !== 'cust' || !cur.user) return;
+  if (!confirm('確定解除 LINE 通知綁定？解除後將立即停止傳送預約通知與到店提醒，原有預約資料不受影響。')) return;
+  try {
+    await lineApiRequest('/api/line/binding/unbind', {
+      customerId: cur.user.id,
+      password: cur.user.pw
+    });
+    customerLineStatusCache = {
+      bound: false,
+      followStatus: 'unbound',
+      notifyEnabled: false,
+      reminderEnabled: false,
+      boundAt: null,
+      addFriendUrl: customerLineStatusCache ? customerLineStatusCache.addFriendUrl : ''
+    };
+    renderCustomerLineCard();
+    toast('已解除 LINE 綁定並停止後續通知', 'sys', '解除成功');
+  } catch (e) {
+    alert(e.message || '解除綁定失敗');
+  }
+}
+
+function openLineBindConfirmModal() {
+  if (!pendingLineBindHandoff || !cur || cur.type !== 'cust' || !cur.user) return;
+  let modal = document.getElementById('line-bind-modal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'line-bind-modal';
+    modal.className = 'modal-overlay hidden';
+    modal.style.zIndex = '10250';
+    modal.innerHTML = '<div class="modal-box" style="max-width:400px" id="line-bind-modal-body"></div>';
+    document.body.appendChild(modal);
+  }
+  document.getElementById('line-bind-modal-body').innerHTML =
+    '<div class="modal-title"><span>確認綁定 LINE 預約通知</span><button class="modal-close" onclick="closeLineBindModal()">✕</button></div>'
+    + '<div style="font-size:13px;line-height:1.8;color:var(--text2);margin-bottom:12px">'
+    + '即將將目前的元氣堂會員帳號「<strong>' + esc(cur.user.name) + '</strong>」與您的 LINE 帳號進行一對一綁定。<br>'
+    + '綁定後僅用於傳送預約建立、確認、改期、取消、婉拒與到店前提醒，不會傳送廣告群發，並可隨時在會員頁解除綁定。'
+    + '</div>'
+    + '<label style="display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.6;margin-bottom:14px;cursor:pointer">'
+    + '<input type="checkbox" id="line-bind-consent" checked> <span>我確認本人操作，並同意透過元氣堂 LINE 官方帳號接收預約狀態與到店提醒通知。</span>'
+    + '</label>'
+    + '<div id="line-bind-err" class="auth-err hidden" style="margin-bottom:10px"></div>'
+    + '<button type="button" class="auth-submit" id="line-bind-submit" onclick="confirmLineAccountLink()">前往 LINE 完成綁定</button>'
+    + '<button type="button" class="sbtn" style="margin-top:8px" onclick="closeLineBindModal()">先不要綁定</button>';
+  modal.classList.remove('hidden');
+}
+
+function closeLineBindModal() {
+  const modal = document.getElementById('line-bind-modal');
+  if (modal) modal.classList.add('hidden');
+  pendingLineBindHandoff = null;
+}
+
+async function confirmLineAccountLink() {
+  const consentEl = document.getElementById('line-bind-consent');
+  const errEl = document.getElementById('line-bind-err');
+  const btn = document.getElementById('line-bind-submit');
+  if (!consentEl || !consentEl.checked) {
+    if (errEl) { errEl.textContent = '請先勾選同意接收預約通知'; errEl.classList.remove('hidden'); }
+    return;
+  }
+  if (!pendingLineBindHandoff || !cur || cur.type !== 'cust' || !cur.user) return;
+  if (btn) { btn.disabled = true; btn.textContent = '驗證中…'; }
+  try {
+    const res = await lineApiRequest('/api/line/binding/prepare-link', {
+      customerId: cur.user.id,
+      password: cur.user.pw,
+      handoffId: pendingLineBindHandoff,
+      confirmConsent: true
+    });
+    pendingLineBindHandoff = null;
+    if (res && res.accountLinkUrl) {
+      window.location.href = res.accountLinkUrl;
+    }
+  } catch (e) {
+    if (errEl) { errEl.textContent = e.message || '綁定驗證失敗'; errEl.classList.remove('hidden'); }
+    if (btn) { btn.disabled = false; btn.textContent = '前往 LINE 完成綁定'; }
+  }
+}
+
+function handleCustomerAppLineHooks() {
+  if (!cur || cur.type !== 'cust') return;
+  refreshCustomerLineStatus();
+  if (pendingDeepLinkView === 'my-bookings') {
+    pendingDeepLinkView = null;
+    const histBtn = document.getElementById('cn-history');
+    if (histBtn && typeof custNav === 'function') {
+      custNav('history', histBtn);
+    }
+  }
+  if (pendingLineBindHandoff) {
+    setTimeout(openLineBindConfirmModal, 120);
+  }
+}
+
+function renderBossLineDashboardShell() {
+  if (!isBossSession()) return bossOnlyMessage();
+  if (!bossLineStatusCache) {
+    return '<div class="section-title">LINE 通知管理與診斷</div>'
+      + '<div style="margin:0 .9rem 1rem;background:#fff;border:1px solid var(--border);border-radius:14px;padding:1.1rem">'
+      + '<div style="font-size:13px;color:var(--text2);line-height:1.75;margin-bottom:10px">'
+      + '為保護會員綁定資料與推播配額，檢視 LINE 通知診斷與修改開關需要驗證店長管理碼。</div>'
+      + '<button type="button" class="pbtn" style="margin:0" onclick="loadBossLineDashboard(true)">輸入店長管理碼並載入診斷面板</button>'
+      + '</div>';
+  }
+  const st = bossLineStatusCache;
+  const cfg = st.config || {};
+  const set = st.settings || {};
+  const quota = st.quota || {};
+  const counts = st.counts || {};
+  const jobs = Array.isArray(st.recentJobs) ? st.recentJobs : [];
+  const boundIds = (st.bindings && st.bindings.boundCustomerIds) || [];
+
+  const quotaAlertHtml = quota.alertLevel === 'critical_95'
+    ? '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:#fff5f5;color:var(--red);font-size:12px;font-weight:700">額度告警：本月用量已達 95% 以上，系統不會自動加購，請確認方案。</div>'
+    : quota.alertLevel === 'warning_80'
+      ? '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:#fff8e0;color:#8a5a00;font-size:12px;font-weight:700">額度提醒：本月用量已達 80% 以上。</div>'
+      : '';
+
+  const quotaText = !quota.configured
+    ? '尚未填入 LINE_CHANNEL_ACCESS_TOKEN（目前為模擬模式）'
+    : quota.type === 'error'
+      ? '查詢失敗：' + esc(quota.error || '')
+      : quota.limit
+        ? `${Number(quota.used || 0)} / ${Number(quota.limit)} 則（${quota.usagePercent}%）`
+        : `本月已發 ${Number(quota.used || 0)} 則（類型：${esc(quota.type || 'unknown')}）`;
+
+  const eventKeys = [
+    ['booking_created', '新預約待確認'],
+    ['booking_confirmed', '預約已確認'],
+    ['booking_rescheduled', '改期／更換項目'],
+    ['booking_cancelled', '預約取消'],
+    ['booking_declined', '預約婉拒'],
+    ['booking_reminder', '到店前提醒'],
+    ['staff_notifications', '員工內部群通知']
+  ];
+
+  const eventCheckboxes = eventKeys.map(([k, label]) =>
+    '<label style="display:inline-flex;align-items:center;gap:5px;margin:4px 10px 4px 0;font-size:12px">'
+    + '<input type="checkbox" class="boss-line-evt" data-evt="' + k + '" ' + (set.enabledEvents && set.enabledEvents[k] !== false ? 'checked' : '') + '> ' + esc(label)
+    + '</label>'
+  ).join('');
+
+  const boundOptions = boundIds.map(cid => {
+    const c = (typeof customers !== 'undefined' ? customers : []).find(row => row.id === cid);
+    const label = c ? `${c.name}（${cid}）` : cid;
+    return '<option value="' + esc(cid) + '">' + esc(label) + '</option>';
+  }).join('');
+
+  const jobsHtml = !jobs.length
+    ? '<div style="text-align:center;color:var(--text3);padding:1rem;font-size:12px">尚無通知工作紀錄</div>'
+    : jobs.map(j => {
+        const canRetry = j.status === 'failed' || j.status === 'skipped';
+        const encodedKey = encodeURIComponent(String(j.jobKey || '')).replace(/'/g, '%27');
+        return '<div style="padding:10px 0;border-bottom:1px solid var(--border);font-size:12px">'
+          + '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">'
+          + '<strong>' + esc(lineEventTypeLabel(j.eventType)) + '（' + (j.recipientRole === 'staff_group' ? '店員群' : '客人 ' + esc(j.customerId || '')) + '）</strong>'
+          + '<span style="font-weight:700;color:' + (j.status === 'accepted_by_line' ? 'var(--green)' : j.status === 'failed' ? 'var(--red)' : 'var(--pu)') + '">' + esc(lineJobStatusLabel(j.status)) + '</span>'
+          + '</div>'
+          + '<div style="color:var(--text3);font-size:11px;margin-top:2px">預約：' + esc(j.bookingId) + ' v' + Number(j.businessVersion || 1) + ' ・ 嘗試：' + Number(j.attempts || 0) + ' 次 ・ 預定：' + esc(formatIsoTaipei(j.scheduledAt)) + '</div>'
+          + '<div style="color:var(--text2);margin-top:4px;line-height:1.5">' + esc(j.messagePreview) + '</div>'
+          + (j.lastErrorMessage ? '<div style="color:var(--red);font-size:11px;margin-top:3px">原因：' + esc(j.lastErrorCode || '') + ' ' + esc(j.lastErrorMessage) + '</div>' : '')
+          + (canRetry ? '<button type="button" class="mini-btn" style="margin-top:6px" onclick="bossRetryLineJob(decodeURIComponent(\'' + encodedKey + '\'))">安全重試此工作</button>' : '')
+          + '</div>';
+      }).join('');
+
+  return '<div class="section-title" style="display:flex;align-items:center;justify-content:space-between">'
+    + '<span>LINE 通知管理與診斷</span>'
+    + '<button type="button" class="mini-btn" onclick="loadBossLineDashboard(false)">重新整理</button>'
+    + '</div>'
+    + '<div style="margin:0 .9rem 1rem;background:#fff;border:1.5px solid ' + (set.enabled ? '#06c755' : 'var(--border)') + ';border-radius:14px;padding:1rem;font-size:12px;line-height:1.85">'
+    + '<div><strong>目前投遞模式：</strong>' + esc(lineDeliveryModeLabel(set.deliveryMode)) + ' ｜ <strong>通知總開關：</strong>' + (set.enabled ? '<span style="color:var(--green)">開啟</span>' : '<span style="color:var(--red)">已關閉（不影響店內預約）</span>') + '</div>'
+    + '<div><strong>Webhook 最近成功時間：</strong>' + esc(formatIsoTaipei(set.lastWebhookSuccessAt)) + '</div>'
+    + '<div><strong>Webhook 網址：</strong><code>' + esc(cfg.webhookUrl || '') + '</code></div>'
+    + '<div><strong>環境金鑰狀態：</strong>Token ' + (cfg.tokenConfigured ? '已設' : '未設') + ' ／ Secret ' + (cfg.secretConfigured ? '已設' : '未設') + ' ／ 正式店員群 ' + (cfg.staffGroupConfigured ? '已設' : '未設') + ' ／ 測試群 ' + (cfg.testStaffGroupConfigured ? '已設' : '未設') + '</div>'
+    + '<div><strong>個人綁定數：</strong>有效綁定 <strong>' + Number((st.bindings && st.bindings.activeCount) || 0) + '</strong> 人（未封鎖 ' + Number((st.bindings && st.bindings.followingCount) || 0) + ' 人）</div>'
+    + '<div><strong>本月用量／額度：</strong>' + quotaText + '</div>'
+    + '<div><strong>佇列統計：</strong>LINE 已受理 ' + Number(counts.accepted_by_line || 0) + ' ・ 模擬 ' + Number(counts.dry_run_logged || 0) + ' ・ 待送 ' + Number(counts.pending || 0) + ' ・ 略過 ' + Number(counts.skipped || 0) + ' ・ 失敗 ' + Number(counts.failed || 0) + '</div>'
+    + '<div style="font-size:11px;color:var(--text3);margin-top:4px">註：狀態「LINE 已受理」僅代表 LINE API 回傳 2xx，正式啟用前請依雙手機實收驗證結果為準。</div>'
+    + quotaAlertHtml
+    + '</div>'
+    + '<div style="margin:0 .9rem 1rem;background:#fff;border:1px solid var(--border);border-radius:14px;padding:1rem">'
+    + '<div style="font-size:13px;font-weight:700;color:var(--pu);margin-bottom:8px">總開關、投遞模式與到店提醒設定</div>'
+    + '<label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:10px;cursor:pointer"><input type="checkbox" id="boss-line-enabled" ' + (set.enabled ? 'checked' : '') + '> <strong>啟用 LINE 通知總開關</strong></label>'
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px">'
+    + '<div class="fg" style="margin:0"><label class="flbl" for="boss-line-mode">投遞模式</label><select class="finp" id="boss-line-mode">'
+    + '<option value="dry_run"' + (set.deliveryMode === 'dry_run' ? ' selected' : '') + '>dry_run（僅模擬紀錄）</option>'
+    + '<option value="allowlist"' + (set.deliveryMode === 'allowlist' ? ' selected' : '') + '>allowlist（僅測試名單）</option>'
+    + '<option value="live"' + (set.deliveryMode === 'live' ? ' selected' : '') + '>live（正式對客人推播）</option>'
+    + '</select></div>'
+    + '<div class="fg" style="margin:0"><label class="flbl" for="boss-line-lead">到店提醒提前（分鐘，0=關閉）</label><input class="finp" id="boss-line-lead" type="number" min="0" max="1440" value="' + Number(set.reminderLeadMinutes ?? 120) + '"></div>'
+    + '</div>'
+    + '<div style="margin-bottom:10px"><div class="flbl">啟用通知事件</div>' + eventCheckboxes + '</div>'
+    + '<div style="display:flex;gap:8px;flex-wrap:wrap">'
+    + '<button type="button" class="pbtn" style="margin:0;flex:1" onclick="saveBossLineSettings()">儲存通知設定</button>'
+    + '<button type="button" class="sbtn" style="margin:0;width:auto" onclick="bossTriggerLineWorker()">立即掃描到期提醒</button>'
+    + '</div></div>'
+    + '<div style="margin:0 .9rem 1rem;background:#fff;border:1px solid var(--border);border-radius:14px;padding:1rem">'
+    + '<div style="font-size:13px;font-weight:700;color:var(--pu);margin-bottom:8px">店長指定試送（僅限已綁定測試帳號或測試群）</div>'
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">'
+    + '<select class="finp" id="boss-line-test-role"><option value="customer">指定已綁定客人</option><option value="staff_group">店員群組</option></select>'
+    + '<select class="finp" id="boss-line-test-cust"><option value="">選擇已綁定會員</option>' + boundOptions + '</select>'
+    + '</div>'
+    + '<button type="button" class="sbtn" style="margin:0" onclick="bossSendLineTest()">執行試送</button>'
+    + '</div>'
+    + '<div style="margin:0 .9rem 1.5rem;background:#fff;border:1px solid var(--border);border-radius:14px;padding:1rem">'
+    + '<div style="font-size:13px;font-weight:700;color:var(--pu);margin-bottom:6px">近期通知工作狀態與失敗原因</div>'
+    + jobsHtml
+    + '</div>';
+}
+
+async function ensureBossCodeForLine(forcePrompt) {
+  if (!requireBoss('管理 LINE 通知設定')) return '';
+  if (!forcePrompt && bossLineRecoveryCodeCache) return bossLineRecoveryCodeCache;
+  const code = await requestManagementCode('管理 LINE 通知');
+  if (code) bossLineRecoveryCodeCache = code;
+  return code || '';
+}
+
+async function loadBossLineDashboard(forcePrompt) {
+  const code = await ensureBossCodeForLine(forcePrompt);
+  if (!code) return;
+  try {
+    bossLineStatusCache = await lineApiRequest('/api/admin/line/status', {
+      actor: lineCurrentActor(),
+      recoveryCode: code
+    });
+    if (typeof renderStaffContent === 'function') renderStaffContent();
+  } catch (e) {
+    if (e.status === 403) bossLineRecoveryCodeCache = '';
+    alert(e.message || '載入 LINE 診斷資料失敗');
+  }
+}
+
+async function saveBossLineSettings() {
+  const code = await ensureBossCodeForLine(false);
+  if (!code) return;
+  const enabled = !!document.getElementById('boss-line-enabled')?.checked;
+  const deliveryMode = document.getElementById('boss-line-mode')?.value || 'dry_run';
+  const reminderLeadMinutes = Number(document.getElementById('boss-line-lead')?.value || 0);
+  if (deliveryMode === 'live' && !confirm('確定切換為 live 正式推播模式？請先確認雙手機實收驗證已完成。')) return;
+  const enabledEvents = {};
+  document.querySelectorAll('.boss-line-evt').forEach(el => {
+    enabledEvents[el.dataset.evt] = !!el.checked;
+  });
+  try {
+    await lineApiRequest('/api/admin/line/settings', {
+      actor: lineCurrentActor(),
+      recoveryCode: code,
+      settings: { enabled, deliveryMode, reminderLeadMinutes, enabledEvents }
+    });
+    toast('LINE 通知設定已儲存', 'sys', '設定完成');
+    await loadBossLineDashboard(false);
+  } catch (e) {
+    if (e.status === 403) bossLineRecoveryCodeCache = '';
+    alert(e.message || '儲存設定失敗');
+  }
+}
+
+async function bossSendLineTest() {
+  const code = await ensureBossCodeForLine(false);
+  if (!code) return;
+  const targetRole = document.getElementById('boss-line-test-role')?.value || 'customer';
+  const customerId = document.getElementById('boss-line-test-cust')?.value || '';
+  try {
+    const res = await lineApiRequest('/api/admin/line/test-send', {
+      actor: lineCurrentActor(),
+      recoveryCode: code,
+      targetRole,
+      customerId
+    });
+    toast('試送結果：' + lineJobStatusLabel(res.job && res.job.status), 'sys', 'LINE 試送');
+    await loadBossLineDashboard(false);
+  } catch (e) {
+    alert(e.message || '試送失敗');
+  }
+}
+
+async function bossRetryLineJob(jobKey) {
+  const code = await ensureBossCodeForLine(false);
+  if (!code) return;
+  try {
+    const res = await lineApiRequest('/api/admin/line/retry-job', {
+      actor: lineCurrentActor(),
+      recoveryCode: code,
+      jobKey
+    });
+    toast('重試結果：' + lineJobStatusLabel(res.job && res.job.status), 'sys', 'LINE 重試');
+    await loadBossLineDashboard(false);
+  } catch (e) {
+    alert(e.message || '重試失敗');
+  }
+}
+
+async function bossTriggerLineWorker() {
+  const code = await ensureBossCodeForLine(false);
+  if (!code) return;
+  try {
+    const res = await lineApiRequest('/api/admin/line/run-worker', {
+      actor: lineCurrentActor(),
+      recoveryCode: code
+    });
+    toast('已掃描並處理 ' + Number(res.processed || 0) + ' 筆到期工作', 'sys', '排程掃描');
+    await loadBossLineDashboard(false);
+  } catch (e) {
+    alert(e.message || '排程掃描失敗');
+  }
+}
+
+function clearLineUiCaches() {
+  customerLineStatusCache = null;
+  bossLineStatusCache = null;
+  bossLineRecoveryCodeCache = '';
+}

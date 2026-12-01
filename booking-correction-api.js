@@ -16,7 +16,7 @@ function interval(b,buffer){
   if(b.endTime&&end<start)end+=1440;
   return {start,end:end+buffer};
 }
-function createBookingCorrectionService({db,managementCode,clock=Date.now}){
+function createBookingCorrectionService({db,managementCode,lineService=null,clock=Date.now}){
   function ready(){if(!db)throw fail(503,'DATABASE_UNAVAILABLE','改單服務尚未連線，請先部署後端');}
   async function actorIn(tx,actor){
     if(!actor||!id(actor.id)||typeof actor.password!=='string'||actor.password.length>128)throw fail(403,'AUTH_REQUIRED','請重新登入店長或管理人員帳號');
@@ -94,6 +94,7 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
       next.reportEditedAt=at;next.reportEditedBy=actor.id;next._updated=at;
       // Read everything first; all writes, coupon release, lock, and audit commit together.
       const staffLock = key => db.collection('bedLocks').doc(key);
+      const staffBumps = [];
       await staffSchedule.guard(current, next, {
         async revision(key){return Number((await tx.get(staffLock(key))).data()?.revision) || 0;},
         async openBookings(){
@@ -102,15 +103,32 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
           return results.flatMap(result => result.docs.map(doc => ({...doc.data(),id:doc.id})));
         },
         async employee(id){return (await tx.get(db.collection('employees').doc(id))).data();},
-        bump(key,revision){tx.set(staffLock(key),{revision});}
+        bump(key,revision){staffBumps.push([staffLock(key),{revision}]);}
       });
+      const serviceChanged = current.status !== 'done' && (
+        C.stable(C.normalizeItems(C.itemsFrom(current))) !== C.stable(C.normalizeItems(C.itemsFrom(next)))
+        || C.bookingMinutes(current) !== C.bookingMinutes(next)
+      );
+      if (serviceChanged) {
+        next.notificationVersion = (Number(current.notificationVersion) || 1) + 1;
+      }
+      const preparedNotice = lineService && serviceChanged
+        ? await lineService.prepareBookingNotifications(tx, {eventType:'booking_rescheduled',booking:next,previousBooking:current,actorRole:actor.role})
+        : null;
+      for (const [sRef, sVal] of staffBumps) tx.set(sRef, sVal);
       tx.set(ref,next);
       if(customerRef)tx.set(customerRef,customer);
       if(lockRef)tx.set(lockRef,{...lockData,_updated:at});
       tx.set(auditRef,{bookingId,requestId,payloadHash,byId:actor.id,byName:actor.name,at,reason:result.reason,
         revision:next.correctionRevision,couponReleased:result.releaseCoupon,couponOverride:result.couponOverride,
         before:C.state(current),after:C.state(next)});
-      return {booking:next,customer:customer?{id:customer.id,coupons:customer.coupons}:null};
+      const noticeMeta = preparedNotice ? lineService.writeBookingNotifications(tx, preparedNotice) : {enqueuedJobKeys:[]};
+      return {booking:next,customer:customer?{id:customer.id,coupons:customer.coupons}:null,notificationJobs:noticeMeta.enqueuedJobKeys};
+    }).then(output => {
+      if (lineService && output && Array.isArray(output.notificationJobs) && output.notificationJobs.length > 0) {
+        lineService.triggerImmediateDrain();
+      }
+      return output;
     });
   }
   async function history(body){

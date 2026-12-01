@@ -1,0 +1,65 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /employees/{employeeId} {
+      allow read: if true;
+      allow update: if request.resource.data.role == resource.data.role
+                    && request.resource.data.id == resource.data.id
+                    && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pw', 'passwordRevision', 'passwordResetAt', 'passwordResetBy']);
+      allow create, delete: if false;
+    }
+
+    // 階段 4 收緊規則：
+    // 新建預約、接案、改期、取消、婉拒與改單全部改走 Render 後端 Admin 交易。
+    // 暫僅允許現場打單、加時與切單（startTime/endTime/extraMins/finalPrice/status -> done）於既有前端執行。
+    match /bookings/{id} {
+      allow read: if true;
+      allow create, delete: if false;
+      allow update: if resource.data.status == 'accepted'
+                    && request.resource.data.status in ['accepted', 'done']
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                        'startTime', 'startTimestamp', 'startDateKey',
+                        'endTime', 'endTimestamp', 'actualElapsedMins',
+                        'extraMins', 'finalPrice', 'status', 'coupon', 'couponStatus', '_updated'
+                      ]);
+    }
+
+    match /bookingCorrections/{id} { allow read, write: if false; }
+
+    match /customers/{id} {
+      allow read, create: if true;
+      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                        'passwordRevision', 'passwordResetAt', 'passwordResetBy',
+                        'lineBound', 'lineFollowStatus', 'lineNotifyEnabled', 'lineReminderEnabled', 'lineBoundAt'
+                      ])
+                    && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['pw'])
+                        || !resource.data.keys().hasAny(['pw']) || resource.data.pw == null || resource.data.pw == '');
+      allow delete: if false;
+    }
+
+    match /accountResets/{id} { allow read, write: if false; }
+    match /lineBindings/{id} { allow read, write: if false; }
+    match /lineUserIndex/{id} { allow read, write: if false; }
+    match /lineLinkSessions/{id} { allow read, write: if false; }
+    match /lineLinkNonces/{id} { allow read, write: if false; }
+    match /lineNotificationJobs/{id} { allow read, write: if false; }
+    match /lineWebhookEvents/{id} { allow read, write: if false; }
+    match /lineSettings/{id} { allow read, write: if false; }
+    match /lineQuotaCache/{id} { allow read, write: if false; }
+
+    match /couponCampaigns/{code} {
+      allow read: if true;
+      allow create, update, delete: if false;
+    }
+    match /couponClaims/{claimId} { allow read, write: if false; }
+    match /phoneBindings/{phoneHash} { allow read, write: if false; }
+    match /clocks/{id} { allow read, write: if true; }
+    match /settings/{id} { allow read, write: if true; }
+    match /schedules/{id} { allow read, write: if true; }
+    match /bedLocks/{id} { allow read, write: if true; }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

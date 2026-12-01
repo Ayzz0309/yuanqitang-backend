@@ -7,6 +7,8 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 const { createBookingCorrectionService, installBookingCorrectionRoutes } = require('./booking-correction-api');
 const { createAccountSupportService, installAccountSupportRoutes } = require('./account-support-api');
+const { createLineNotificationService, installLineRoutes } = require('./line-notification-service');
+const { createBookingWriteService, installBookingWriteRoutes } = require('./booking-write-api');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -111,6 +113,23 @@ const recoveryLimiter = rateLimit({
 });
 
 const accountSupportService = createAccountSupportService({ db: firestore, managementCode: BOSS_RECOVERY_CODE });
+const lineNotificationService = createLineNotificationService({
+  db: firestore,
+  channelAccessToken: LINE_TOKEN,
+  channelSecret: LINE_SECRET,
+  staffGroupId: STAFF_GROUP_ID
+});
+const bookingWriteService = createBookingWriteService({
+  db: firestore,
+  lineService: lineNotificationService
+});
+const webhookLimiter = rateLimit({
+  windowMs: 1 * 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Webhook 請求過於頻繁' }
+});
 
 const DEFAULT_COUPON_CAMPAIGNS = Object.freeze({
   NEW_MEMBER_BOWL90: {
@@ -441,7 +460,7 @@ async function sendLineMsg(to, text) {
 }
 
 // ── 健康檢查 ──
-app.get('/', (req, res) => res.json({ status: 'ok', service: '元氣堂預約系統後端', version: '2.1.11' }));
+app.get('/', (req, res) => res.json({ status: 'ok', service: '元氣堂預約系統後端', version: '2.2.0' }));
 
 // ── 員工註冊（註冊碼只存在 Render 環境變數）──
 app.post('/api/register/employee', registrationLimiter, async (req, res) => {
@@ -623,6 +642,9 @@ app.post('/api/admin/delete-customer', adminLimiter, async (req, res) => {
     }
     batch.delete(ref);
     await batch.commit();
+    await lineNotificationService.cleanupDeletedCustomer(customerId).catch(err => {
+      console.warn('刪除客人時清理 LINE 綁定失敗:', err && err.message ? err.message : err);
+    });
     return res.json({
       ok: true,
       customerId,
@@ -1083,113 +1105,36 @@ app.post('/api/coupons/welcome-member', couponLimiter, async (req, res) => {
 
 // 帳號登入、店長救援與指定帳號重設統一由 account-support-api 處理。
 
-// ── 客人預約通知 ──
-app.post('/api/notify/new-booking', notificationLimiter, async (req, res) => {
-  let notice;
-  try {
-    notice = normalizeNotice(req.body);
-  } catch (error) {
-    return res.status(error.status || 400).json({ error: '通知資料格式不完整或超出限制' });
+// 舊版前端通知端點（過渡期相容停用：不再代發任意文字，也不再寄往 CUSTOMER_GROUP_ID）
+const DISABLE_LEGACY_NOTIFY = process.env.LINE_DISABLE_LEGACY_NOTIFY === 'true';
+
+app.post('/api/notify/new-booking', notificationLimiter, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (DISABLE_LEGACY_NOTIFY) {
+    return res.status(410).json({ ok: false, deprecated: true, error: '此舊版通知端點已停用，預約通知改由後端交易自動處理' });
   }
-  const { name, phone, svc, dur, date, time, price, note } = notice;
-  const sentAt = new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Taipei' });
-
-  const staffMsg = `【元氣堂】新預約通知 ${sentAt} 📋
-━━━━━━━━━━━━━
-客人：${name}
-電話：${phone}
-服務項目：${svc} ${dur}
-日期：${date} ${time}
-費用：NT$${price}
-${note ? '備註：' + note : ''}
-━━━━━━━━━━━━━
-請登入系統接案 👆`;
-
-  const custMsg = `【元氣堂】預約成功！✅
-━━━━━━━━━━━━━
-服務項目：${svc} ${dur}
-日期：${date} ${time}
-費用：NT$${price}
-━━━━━━━━━━━━━
-我們會盡快確認，敬請稍候
-如需修改請來電：0987-450-468`;
-
-  try {
-    const results = await Promise.all([
-      sendLineMsg(STAFF_GROUP_ID, staffMsg),
-      sendLineMsg(CUSTOMER_GROUP_ID, custMsg)
-    ]);
-    return res.json({ ok: true, sent: results.filter(result => result.sent).length });
-  } catch (error) {
-    return res.status(502).json({ error: 'LINE 通知傳送失敗，預約資料不受影響' });
-  }
+  return res.json({ ok: true, deprecated: true, sent: 0, message: '已停止瀏覽器代發，預約通知改由後端交易處理' });
 });
 
-// ── 員工接案通知 ──
-app.post('/api/notify/accepted', notificationLimiter, async (req, res) => {
-  let notice;
-  try {
-    notice = normalizeNotice(req.body);
-    if (!notice.empId || !notice.empName) throw Object.assign(new Error('INVALID_EMPLOYEE'), { status: 400 });
-  } catch (error) {
-    return res.status(error.status || 400).json({ error: '通知資料格式不完整或超出限制' });
+app.post('/api/notify/accepted', notificationLimiter, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (DISABLE_LEGACY_NOTIFY) {
+    return res.status(410).json({ ok: false, deprecated: true, error: '此舊版通知端點已停用，預約通知改由後端交易自動處理' });
   }
-  const { empId, empName, name, phone, svc, dur, date, time, price } = notice;
-  const sentAt = new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Taipei' });
-
-  const staffMsg = `【元氣堂後台】接案確認 ${sentAt} ✅
-━━━━━━━━━━━━━
-員工：${empName}（${empId}）已接案
-客人：${name} ／ ${phone}
-服務項目：${svc} ${dur}
-日期：${date} ${time}
-費用：NT$${price}
-━━━━━━━━━━━━━`;
-
-  const custMsg = `【元氣堂】您的預約已確認 🎉
-━━━━━━━━━━━━━
-服務項目：${svc} ${dur}
-日期：${date} ${time}
-費用：NT$${price}
-接待師傅：${empName}
-━━━━━━━━━━━━━
-請準時到場，期待為您服務！
-如有疑問：0987-450-468`;
-
-  try {
-    const results = await Promise.all([
-      sendLineMsg(STAFF_GROUP_ID, staffMsg),
-      sendLineMsg(CUSTOMER_GROUP_ID, custMsg)
-    ]);
-    return res.json({ ok: true, sent: results.filter(result => result.sent).length });
-  } catch (error) {
-    return res.status(502).json({ error: 'LINE 通知傳送失敗，接案資料不受影響' });
-  }
+  return res.json({ ok: true, deprecated: true, sent: 0, message: '已停止瀏覽器代發，預約通知改由後端交易處理' });
 });
 
-// ── LINE Webhook（拿 Group ID 用）──
-app.post('/webhook', (req, res) => {
-  if (!LINE_SECRET) return res.status(503).json({ error: 'LINE_CHANNEL_SECRET 尚未設定' });
-  if (!validLineSignature(req)) return res.status(401).json({ error: 'LINE 簽章驗證失敗' });
-  res.sendStatus(200);
-  const events = req.body && Array.isArray(req.body.events) ? req.body.events : [];
-  events.forEach(event => {
-    const src = event && event.source ? event.source : {};
-    if (src.type === 'group') {
-      console.log(LOG_LINE_SOURCE_IDS ? `GROUP ID: ${src.groupId}` : `收到群組事件（ID 尾碼：${String(src.groupId || '').slice(-6)}）`);
-    }
-    if (src.type === 'room') {
-      console.log(LOG_LINE_SOURCE_IDS ? `ROOM ID: ${src.roomId}` : `收到聊天室事件（ID 尾碼：${String(src.roomId || '').slice(-6)}）`);
-    }
-  });
-});
-
-// ── 查詢 Group ID（給老闆用）──
-app.get('/api/check-groups', (req, res) => {
+// 基礎設定狀態檢查（不揭露密鑰或收件人識別碼）
+app.get('/api/check-groups', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const settings = await lineNotificationService.readSettings().catch(() => ({ deliveryMode: 'dry_run', enabled: false }));
   res.json({
     staffGroupConfigured: !!STAFF_GROUP_ID,
-    customerGroupConfigured: !!CUSTOMER_GROUP_ID,
-    tokenSet: !!LINE_TOKEN
+    customerGroupDeprecated: true,
+    tokenSet: !!LINE_TOKEN,
+    secretSet: !!LINE_SECRET,
+    deliveryMode: settings.deliveryMode,
+    notificationsEnabled: settings.enabled !== false
   });
 });
 
@@ -1198,7 +1143,32 @@ installAccountSupportRoutes({
   loginLimiter, adminLimiter, recoveryLimiter
 });
 
-installBookingCorrectionRoutes({app,service:createBookingCorrectionService({db:firestore,managementCode:BOSS_RECOVERY_CODE}),limiter:adminLimiter});
+installBookingCorrectionRoutes({
+  app,
+  service: createBookingCorrectionService({
+    db: firestore,
+    managementCode: BOSS_RECOVERY_CODE,
+    lineService: lineNotificationService
+  }),
+  limiter: adminLimiter
+});
+
+installBookingWriteRoutes({
+  app,
+  service: bookingWriteService,
+  customerLimiter: notificationLimiter,
+  staffLimiter: notificationLimiter
+});
+
+installLineRoutes({
+  app,
+  lineService: lineNotificationService,
+  accountSupportService,
+  db: firestore,
+  customerLimiter: notificationLimiter,
+  adminLimiter,
+  webhookLimiter
+});
 
 app.use((error, req, res, next) => {
   if (error && error.message === 'CORS_ORIGIN_DENIED') {
@@ -1212,5 +1182,5 @@ app.use((error, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 3000;
-if(require.main===module)app.listen(PORT, () => console.log(`元氣堂後端啟動 port ${PORT}`));
-module.exports=app;
+if (require.main === module) app.listen(PORT, () => console.log(`元氣堂後端啟動 port ${PORT}`));
+module.exports = app;
