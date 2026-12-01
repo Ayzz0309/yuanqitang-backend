@@ -3,6 +3,7 @@ const crypto=require('node:crypto');
 const C=require('./booking-correction');
 const staffSchedule = require('./therapist-schedule');
 const catalog=require('./service-catalog');
+const {createAuthSessionService}=require('./auth-session-service');
 function fail(status,code,message){return Object.assign(new Error(code),{status,publicMessage:message});}
 function equal(a,b){const x=Buffer.from(String(a||'')),y=Buffer.from(String(b||''));return y.length>0&&x.length===y.length&&crypto.timingSafeEqual(x,y);}
 function id(value){return typeof value==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(value)?value:'';}
@@ -16,22 +17,26 @@ function interval(b,buffer){
   if(b.endTime&&end<start)end+=1440;
   return {start,end:end+buffer};
 }
-function createBookingCorrectionService({db,managementCode,clock=Date.now}){
+function createBookingCorrectionService({db,managementCode,lineService=null,authService=null,clock=Date.now}){
+  const auth=authService||createAuthSessionService({db,clock});
   function ready(){if(!db)throw fail(503,'DATABASE_UNAVAILABLE','改單服務尚未連線，請先部署後端');}
-  async function actorIn(tx,actor){
-    if(!actor||!id(actor.id)||typeof actor.password!=='string'||actor.password.length>128)throw fail(403,'AUTH_REQUIRED','請重新登入店長或管理人員帳號');
-    const snapshot=await tx.get(db.collection('employees').doc(actor.id)),employee=snapshot.exists?snapshot.data():{};
-    if(!equal(actor.password,employee.pw)||!['boss','manager'].includes(employee.role))throw fail(403,'ROLE_DENIED','此帳號沒有改單權限');
-    return {id:snapshot.id,name:C.text(employee.name||snapshot.id,80),role:employee.role};
+  async function actorIn(tx,actor,req=null,body={}){
+    try{
+      const verified=await auth.authenticateInTx(tx,{req,body,actor,expectedKind:'employee',allowedRoles:['boss','manager']});
+      return {id:verified.id,name:C.text((verified.data&&verified.data.name)||verified.id,80),role:verified.role};
+    }catch(err){
+      if(err&&err.status===401)throw err;
+      throw fail(403,err&&err.code||'ROLE_DENIED',err&&err.publicMessage||'此帳號沒有改單權限');
+    }
   }
   function requireBoss(actor,code){if(actor.role!=='boss'||!equal(code,managementCode))throw fail(403,'BOSS_CODE_REQUIRED','更正完成單據或查看修改紀錄需輸入正確的店長管理碼');}
-  async function correct(body){
+  async function correct(body,req=null){
     ready();const bookingId=id(body.bookingId),requestId=String(body.requestId||'');
     if(!bookingId||!/^[a-f0-9-]{36}$/i.test(requestId)||!/^[a-f0-9]{64}$/i.test(body.expectedFingerprint||''))throw fail(400,'INPUT_INVALID','改單資料不完整，請關閉後重新開啟');
     const input={items:body.items,note:body.note,reason:body.reason,discountAmount:body.discountAmount,finalPrice:body.finalPrice,releaseCoupon:body.releaseCoupon===true};
     const payloadHash=hash(C.stable(input)),ref=db.collection('bookings').doc(bookingId),auditRef=db.collection('bookingCorrections').doc(bookingId+'_'+requestId);
     return db.runTransaction(async tx=>{
-      const actor=await actorIn(tx,body.actor);
+      const actor=await actorIn(tx,body.actor,req,body);
       const snapshot=await tx.get(ref);if(!snapshot.exists)throw fail(404,'BOOKING_NOT_FOUND','找不到這筆預約');
       const current={...snapshot.data(),id:bookingId};
       if(current.status==='done')requireBoss(actor,body.recoveryCode);
@@ -94,6 +99,7 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
       next.reportEditedAt=at;next.reportEditedBy=actor.id;next._updated=at;
       // Read everything first; all writes, coupon release, lock, and audit commit together.
       const staffLock = key => db.collection('bedLocks').doc(key);
+      const staffBumps = [];
       await staffSchedule.guard(current, next, {
         async revision(key){return Number((await tx.get(staffLock(key))).data()?.revision) || 0;},
         async openBookings(){
@@ -102,27 +108,44 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
           return results.flatMap(result => result.docs.map(doc => ({...doc.data(),id:doc.id})));
         },
         async employee(id){return (await tx.get(db.collection('employees').doc(id))).data();},
-        bump(key,revision){tx.set(staffLock(key),{revision});}
+        bump(key,revision){staffBumps.push([staffLock(key),{revision}]);}
       });
+      const serviceChanged = current.status !== 'done' && (
+        C.stable(C.normalizeItems(C.itemsFrom(current))) !== C.stable(C.normalizeItems(C.itemsFrom(next)))
+        || C.bookingMinutes(current) !== C.bookingMinutes(next)
+      );
+      if (serviceChanged) {
+        next.notificationVersion = (Number(current.notificationVersion) || 1) + 1;
+      }
+      const preparedNotice = lineService && serviceChanged
+        ? await lineService.prepareBookingNotifications(tx, {eventType:'booking_rescheduled',booking:next,previousBooking:current,actorRole:actor.role})
+        : null;
+      for (const [sRef, sVal] of staffBumps) tx.set(sRef, sVal);
       tx.set(ref,next);
       if(customerRef)tx.set(customerRef,customer);
       if(lockRef)tx.set(lockRef,{...lockData,_updated:at});
       tx.set(auditRef,{bookingId,requestId,payloadHash,byId:actor.id,byName:actor.name,at,reason:result.reason,
         revision:next.correctionRevision,couponReleased:result.releaseCoupon,couponOverride:result.couponOverride,
         before:C.state(current),after:C.state(next)});
-      return {booking:next,customer:customer?{id:customer.id,coupons:customer.coupons}:null};
+      const noticeMeta = preparedNotice ? lineService.writeBookingNotifications(tx, preparedNotice) : {enqueuedJobKeys:[]};
+      return {booking:next,customer:customer?{id:customer.id,coupons:customer.coupons}:null,notificationJobs:noticeMeta.enqueuedJobKeys};
+    }).then(output => {
+      if (lineService && output && Array.isArray(output.notificationJobs) && output.notificationJobs.length > 0) {
+        lineService.triggerImmediateDrain();
+      }
+      return output;
     });
   }
-  async function history(body){
+  async function history(body,req=null){
     ready();const bookingId=id(body.bookingId);if(!bookingId)throw fail(400,'BOOKING_ID_REQUIRED','請指定單據');
-    await db.runTransaction(async tx=>{const actor=await actorIn(tx,body.actor);requireBoss(actor,body.recoveryCode);});
+    await db.runTransaction(async tx=>{const actor=await actorIn(tx,body.actor,req,body);requireBoss(actor,body.recoveryCode);});
     const records=await db.collection('bookingCorrections').where('bookingId','==',bookingId).get();
     return {history:records.docs.map(doc=>{const {payloadHash,...record}=doc.data();return record;}).sort((a,b)=>b.at.localeCompare(a.at)||b.revision-a.revision).slice(0,50)};
   }
   return {correct,history};
 }
 function installBookingCorrectionRoutes({app,service,limiter}){
-  const route=action=>async(req,res)=>{try{res.json({ok:true,...await action(req.body||{})});}catch(error){res.status(error.status||500).json({error:error.publicMessage||'更正儲存失敗，原單據已保留',code:error.code||error.message});}};
+  const route=action=>async(req,res)=>{res.setHeader('Cache-Control','no-store');try{res.json({ok:true,...await action(req.body||{},req)});}catch(error){res.status(error.status||500).json({error:error.publicMessage||'更正儲存失敗，原單據已保留',code:error.code||error.message});}};
   app.post('/api/admin/correct-booking',limiter,route(service.correct));
   app.post('/api/admin/booking-corrections',limiter,route(service.history));
 }

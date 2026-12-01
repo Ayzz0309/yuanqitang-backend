@@ -6,7 +6,7 @@ function correctionButtonHtml(id,label='更正單據'){
   return '<button class="mini-btn primary" style="margin-top:6px" onclick="openBookingCorrection(decodeURIComponent(\''+encoded+'\'))">'+esc(label)+'</button>';
 }
 
-function correctionActor(){return {id:cur.user.id,password:cur.user.pw};}
+function correctionActor(){return (typeof cur!=='undefined'&&cur&&cur.sessionToken)?{id:cur.user.id}:{id:cur.user.id,password:cur.user.pw};}
 function correctionModal(){
   let el=document.getElementById('booking-correction-modal');
   if(!el){
@@ -100,7 +100,7 @@ function closeBookingCorrection(){
   if(draft?.returnFocus?.isConnected)draft.returnFocus.focus();
 }
 async function correctionRequest(path,payload){
-  const response=await fetch(LINE_CONFIG.backendUrl+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(25000)});
+  const headers={'Content-Type':'application/json'};if(typeof cur!=='undefined'&&cur&&cur.sessionToken)headers['Authorization']='Bearer '+cur.sessionToken;const response=await fetch(LINE_CONFIG.backendUrl+path,{method:'POST',headers,body:JSON.stringify(payload),signal:AbortSignal.timeout(25000)});
   const result=await response.json().catch(()=>({}));if(!response.ok)throw new Error(result.error||'更正儲存失敗');return result;
 }
 async function saveBookingCorrection(){

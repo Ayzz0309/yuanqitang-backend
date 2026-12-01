@@ -2,11 +2,14 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const crypto = require('crypto');
-const rateLimit = require('express-rate-limit');
+const { createRateLimiters } = require('./rate-limiters');
 const { initializeApp, cert } = require('firebase-admin/app');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 const { createBookingCorrectionService, installBookingCorrectionRoutes } = require('./booking-correction-api');
-const { createAccountSupportService, installAccountSupportRoutes } = require('./account-support-api');
+const { createAuthSessionService } = require('./auth-session-service');
+const { createAccountSupportService, installAccountSupportRoutes, publicAccount } = require('./account-support-api');
+const { createLineNotificationService, installLineRoutes } = require('./line-notification-service');
+const { createBookingWriteService, installBookingWriteRoutes } = require('./booking-write-api');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -33,7 +36,7 @@ app.use(cors({
     return callback(error);
   },
   methods: ['GET', 'POST'],
-  allowedHeaders: ['Content-Type', 'X-Line-Signature'],
+  allowedHeaders: ['Content-Type', 'X-Line-Signature', 'Authorization'],
   maxAge: 86400
 }));
 app.use(express.json({
@@ -69,48 +72,42 @@ try {
   console.error('Firebase Admin 初始化失敗:', error.message);
 }
 
-const registrationLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: '嘗試次數過多，請 15 分鐘後再試' }
+const {
+  loginLimiter,
+  sessionReadLimiter,
+  bookingWriteLimiter,
+  registrationLimiter,
+  recoveryLimiter,
+  adminLimiter,
+  couponLimiter,
+  notificationLimiter,
+  webhookLimiter
+} = createRateLimiters();
+
+const authSessionService = createAuthSessionService({
+  db: firestore,
+  migrateOnLogin: process.env.AUTH_MIGRATE_ON_LOGIN !== 'false',
+  allowLegacyActorPassword: process.env.AUTH_ALLOW_LEGACY_ACTOR_PASSWORD !== 'false'
+});
+const accountSupportService = createAccountSupportService({
+  db: firestore,
+  managementCode: BOSS_RECOVERY_CODE,
+  authService: authSessionService,
+  migrateOnLogin: process.env.AUTH_MIGRATE_ON_LOGIN !== 'false'
+});
+const lineNotificationService = createLineNotificationService({
+  db: firestore,
+  channelAccessToken: LINE_TOKEN,
+  channelSecret: LINE_SECRET,
+  staffGroupId: STAFF_GROUP_ID,
+  authService: authSessionService
+});
+const bookingWriteService = createBookingWriteService({
+  db: firestore,
+  lineService: lineNotificationService,
+  authService: authSessionService
 });
 
-const notificationLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 60,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: '通知請求過於頻繁，請稍後再試' }
-});
-
-const adminLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 40,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: '店長管理操作過於頻繁，請稍後再試' }
-});
-
-const couponLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: '優惠券操作過於頻繁，請 15 分鐘後再試' }
-});
-
-const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, max: 40, standardHeaders: true, legacyHeaders: false,
-  message: { error: '登入嘗試次數過多，請稍後再試' }
-});
-const recoveryLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, max: 8, standardHeaders: true, legacyHeaders: false,
-  message: { error: '密碼救援嘗試次數過多，請 15 分鐘後再試' }
-});
-
-const accountSupportService = createAccountSupportService({ db: firestore, managementCode: BOSS_RECOVERY_CODE });
 
 const DEFAULT_COUPON_CAMPAIGNS = Object.freeze({
   NEW_MEMBER_BOWL90: {
@@ -287,21 +284,34 @@ function buildCouponInstance(campaign, source, issuedBy) {
   };
 }
 
-async function issueCouponToCustomer({ customerId, code, source, issuedBy, password, requireRecentMember = false, allowAutoIssue = false }) {
-  const safeCustomerId = cleanDocumentId(customerId);
+async function issueCouponToCustomer({ customerId, code, source, issuedBy, password, req = null, body = null, requireCustomerAuth = false, requireRecentMember = false, allowAutoIssue = false }) {
   const safeCode = cleanCouponCode(code);
-  if (!safeCustomerId || !safeCode) throw Object.assign(new Error('INVALID_COUPON_REQUEST'), { status: 400, publicMessage: '優惠券資料不完整' });
-  const customerRef = firestore.collection('customers').doc(safeCustomerId);
+  let safeCustomerId = cleanDocumentId(customerId);
+  if (!safeCode) throw Object.assign(new Error('INVALID_COUPON_REQUEST'), { status: 400, publicMessage: '優惠券資料不完整' });
   const campaignRef = firestore.collection('couponCampaigns').doc(safeCode);
   const result = await firestore.runTransaction(async transaction => {
-    const customerSnapshot = await transaction.get(customerRef);
-    const campaignSnapshot = await transaction.get(campaignRef);
-    if (!customerSnapshot.exists) throw Object.assign(new Error('CUSTOMER_NOT_FOUND'), { status: 404, publicMessage: '找不到此客人帳號' });
-    if (!campaignSnapshot.exists) throw Object.assign(new Error('COUPON_NOT_FOUND'), { status: 404, publicMessage: '優惠碼無效' });
-    const customer = customerSnapshot.data();
-    if (password !== undefined && (!customer.pw || !safeCodeEqual(password, customer.pw))) {
-      throw Object.assign(new Error('CUSTOMER_AUTH_FAILED'), { status: 403, publicMessage: '客人帳號驗證失敗，請重新登入' });
+    let customerRef;
+    let customer;
+    if (requireCustomerAuth) {
+      const verified = await authSessionService.authenticateInTx(transaction, {
+        req,
+        body: body || { customerId: safeCustomerId, password },
+        expectedKind: 'customer',
+        legacyId: safeCustomerId,
+        legacyPassword: password
+      });
+      safeCustomerId = verified.id;
+      customerRef = verified.ref;
+      customer = verified.data;
+    } else {
+      if (!safeCustomerId) throw Object.assign(new Error('INVALID_COUPON_REQUEST'), { status: 400, publicMessage: '優惠券資料不完整' });
+      customerRef = firestore.collection('customers').doc(safeCustomerId);
+      const customerSnapshot = await transaction.get(customerRef);
+      if (!customerSnapshot.exists) throw Object.assign(new Error('CUSTOMER_NOT_FOUND'), { status: 404, publicMessage: '找不到此客人帳號' });
+      customer = customerSnapshot.data();
     }
+    const campaignSnapshot = await transaction.get(campaignRef);
+    if (!campaignSnapshot.exists) throw Object.assign(new Error('COUPON_NOT_FOUND'), { status: 404, publicMessage: '優惠碼無效' });
     const phone = normalizePhone(customer.phone);
     if (!/^09\d{8}$/.test(phone)) {
       throw Object.assign(new Error('CUSTOMER_PHONE_INVALID'), { status: 409, publicMessage: '此帳號沒有正確手機號碼，請聯絡店家更正後再領取' });
@@ -441,7 +451,7 @@ async function sendLineMsg(to, text) {
 }
 
 // ── 健康檢查 ──
-app.get('/', (req, res) => res.json({ status: 'ok', service: '元氣堂預約系統後端', version: '2.1.11' }));
+app.get('/', (req, res) => res.json({ status: 'ok', service: '元氣堂預約系統後端', version: '2.2.3' }));
 
 // ── 員工註冊（註冊碼只存在 Render 環境變數）──
 app.post('/api/register/employee', registrationLimiter, async (req, res) => {
@@ -493,25 +503,39 @@ app.post('/api/register/employee', registrationLimiter, async (req, res) => {
         error.code = 'therapist-taken';
         throw error;
       }
+      const nowIso = new Date().toISOString();
       transaction.create(ref, {
         id,
         name,
         therapistId,
-        pw: password,
         role: 'staff',
+        hasLoginAccount: true,
+        passwordRevision: 0,
         lineId,
         cases: [],
         clockIn: null,
         clockOut: null,
         clockLog: [],
         createdAt: FieldValue.serverTimestamp(),
+        authMigratedAt: nowIso,
         createdVia: 'registration-code'
+      });
+      authSessionService.writeAccountCredential(transaction, {
+        kind: 'employee',
+        accountId: id,
+        password,
+        passwordRevision: 0,
+        nowIso
       });
     });
 
+    const session = await authSessionService.issueSession({ kind: 'employee', accountId: id, role: 'staff', passwordRevision: 0 });
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(201).json({
       ok: true,
-      employee: { id, name, therapistId, role: 'staff', lineId, cases: [], clockIn: null, clockOut: null, clockLog: [] }
+      employee: { id, name, therapistId, role: 'staff', hasLoginAccount: true, passwordRevision: 0, lineId, cases: [], clockIn: null, clockOut: null, clockLog: [] },
+      sessionToken: session.sessionToken,
+      sessionExpiresAt: session.sessionExpiresAt
     });
   } catch (error) {
     if (error.code === 'employee-exists') {
@@ -524,6 +548,9 @@ app.post('/api/register/employee', registrationLimiter, async (req, res) => {
     return res.status(500).json({ error: '員工帳號建立失敗，請稍後再試' });
   }
 });
+
+
+// 客人註冊、舊客認領與歷史連結統一由 account-support-api 處理。
 
 // ── 店長刪除指定員工帳號（保留預約、報表、班表與打卡歷史）──
 app.post('/api/admin/delete-employee', registrationLimiter, async (req, res) => {
@@ -548,6 +575,8 @@ app.post('/api/admin/delete-employee', registrationLimiter, async (req, res) => 
       return res.status(403).json({ error: '店長帳號受保護，不可刪除' });
     }
     await ref.delete();
+    await firestore.collection('accountCredentials').doc(authSessionService.credentialDocId('employee', employeeId)).delete().catch(() => {});
+    await authSessionService.revokeAccountSessions('employee', employeeId).catch(() => {});
     return res.json({ ok: true, employeeId, employeeName: cleanString(employee.name, 80) });
   } catch (error) {
     console.error('刪除指定員工失敗:', error.message);
@@ -623,6 +652,11 @@ app.post('/api/admin/delete-customer', adminLimiter, async (req, res) => {
     }
     batch.delete(ref);
     await batch.commit();
+    await firestore.collection('accountCredentials').doc(authSessionService.credentialDocId('customer', customerId)).delete().catch(() => {});
+    await authSessionService.revokeAccountSessions('customer', customerId).catch(() => {});
+    await lineNotificationService.cleanupDeletedCustomer(customerId).catch(err => {
+      console.warn('刪除客人時清理 LINE 綁定失敗:', err && err.message ? err.message : err);
+    });
     return res.json({
       ok: true,
       customerId,
@@ -635,147 +669,7 @@ app.post('/api/admin/delete-customer', adminLimiter, async (req, res) => {
   }
 });
 
-// ── 店長將「僅歷史紀錄」連結到既有可登入會員帳號 ──
-app.post('/api/admin/link-customer-history', adminLimiter, async (req, res) => {
-  if (!firestore || !BOSS_RECOVERY_CODE) {
-    return res.status(503).json({ error: '會員連結功能尚未完成設定，請聯絡網站管理者設定店長管理碼' });
-  }
-  const body = req.body && typeof req.body === 'object' ? req.body : {};
-  if (!safeCodeEqual(String(body.recoveryCode || ''), BOSS_RECOVERY_CODE)) {
-    return res.status(403).json({ error: '店長管理碼不正確，請向網站管理者確認' });
-  }
-  const targetCustomerId = cleanDocumentId(body.targetCustomerId);
-  const bookingIds = [...new Set((Array.isArray(body.bookingIds) ? body.bookingIds : [])
-    .map(value => cleanDocumentId(value))
-    .filter(Boolean))].slice(0, 100);
-  if (!targetCustomerId) return res.status(400).json({ error: '請選擇要連結的會員帳號' });
-  if (!bookingIds.length) return res.status(400).json({ error: '找不到要連結的歷史紀錄' });
-  if (Array.isArray(body.bookingIds) && body.bookingIds.length > 100) {
-    return res.status(400).json({ error: '單次最多可連結 100 筆歷史紀錄' });
-  }
-
-  try {
-    const result = await firestore.runTransaction(async transaction => {
-      await accountSupportService.authorizeBoss(transaction, body);
-      // 在同一交易內重新讀取全部會員，避免用舊畫面資料連結到重複手機。
-      const customerList = await transaction.get(firestore.collection('customers'));
-      const targetSnapshot = customerList.docs.find(snapshot => snapshot.id === targetCustomerId);
-      if (!targetSnapshot) {
-        throw Object.assign(new Error('TARGET_CUSTOMER_NOT_FOUND'), { status: 404, publicMessage: '找不到選擇的會員帳號，可能已被刪除' });
-      }
-      const target = targetSnapshot.data();
-      if (!target.pw) {
-        throw Object.assign(new Error('TARGET_NOT_LOGIN_ACCOUNT'), { status: 409, publicMessage: '只能連結到已有密碼、可登入的會員帳號' });
-      }
-
-      const bookingSnapshots = [];
-      for (const bookingId of bookingIds) {
-        bookingSnapshots.push(await transaction.get(firestore.collection('bookings').doc(bookingId)));
-      }
-      if (bookingSnapshots.some(snapshot => !snapshot.exists)) {
-        throw Object.assign(new Error('HISTORY_BOOKING_NOT_FOUND'), { status: 409, publicMessage: '部分歷史紀錄已變更，請重新整理畫面後再連結' });
-      }
-
-      const validHistoryPhones = [...new Set(bookingSnapshots
-        .map(snapshot => normalizePhone(snapshot.data().phone))
-        .filter(phone => /^09\d{8}$/.test(phone)))];
-      if (validHistoryPhones.length > 1) {
-        throw Object.assign(new Error('MULTIPLE_HISTORY_PHONES'), { status: 409, publicMessage: '這組歷史紀錄含有不同手機號碼，請先修正預約資料再連結' });
-      }
-      const historyPhone = validHistoryPhones[0] || '';
-      const targetPhone = normalizePhone(target.phone);
-      if (historyPhone && /^09\d{8}$/.test(targetPhone) && targetPhone !== historyPhone) {
-        throw Object.assign(new Error('TARGET_PHONE_MISMATCH'), {
-          status: 409,
-          publicMessage: `歷史手機 ${historyPhone} 與選擇帳號的手機 ${targetPhone} 不同，為避免連錯人已停止`
-        });
-      }
-      const linkedPhone = historyPhone || (/^09\d{8}$/.test(targetPhone) ? targetPhone : '');
-
-      if (linkedPhone) {
-        const duplicate = customerList.docs.find(snapshot => snapshot.id !== targetCustomerId && normalizePhone(snapshot.data().phone) === linkedPhone);
-        if (duplicate) {
-          const duplicateName = cleanString(duplicate.data().name || duplicate.id, 80);
-          throw Object.assign(new Error('PHONE_DUPLICATED'), {
-            status: 409,
-            publicMessage: `手機 ${linkedPhone} 已綁定其他會員「${duplicateName}」，不可重複連結`
-          });
-        }
-      }
-
-      // 若歷史預約已指向另一個仍存在的帳號，不允許強制覆蓋。
-      const activeCustomerIds = new Set(customerList.docs.map(snapshot => snapshot.id));
-      const conflictingBooking = bookingSnapshots.find(snapshot => {
-        const currentId = cleanDocumentId(snapshot.data().custId);
-        return currentId && currentId !== 'MANUAL' && currentId !== targetCustomerId && activeCustomerIds.has(currentId);
-      });
-      if (conflictingBooking) {
-        throw Object.assign(new Error('BOOKING_ALREADY_LINKED'), { status: 409, publicMessage: '其中一筆預約已連結其他存在的會員帳號，未進行覆蓋' });
-      }
-
-      let bindingRef = null;
-      let staleBindingReclaimed = false;
-      if (linkedPhone) {
-        bindingRef = firestore.collection('phoneBindings').doc(phoneBindingDocumentId(linkedPhone));
-        const bindingSnapshot = await transaction.get(bindingRef);
-        if (bindingSnapshot.exists) {
-          const boundCustomerId = cleanDocumentId(bindingSnapshot.data().customerId);
-          if (boundCustomerId && boundCustomerId !== targetCustomerId && activeCustomerIds.has(boundCustomerId)) {
-            const owner = customerList.docs.find(snapshot => snapshot.id === boundCustomerId);
-            throw Object.assign(new Error('PHONE_ALREADY_BOUND'), {
-              status: 409,
-              publicMessage: `手機 ${linkedPhone} 已綁定其他會員「${cleanString(owner && owner.data().name || boundCustomerId, 80)}」，不可重複連結`
-            });
-          }
-          staleBindingReclaimed = !!(boundCustomerId && boundCustomerId !== targetCustomerId && !activeCustomerIds.has(boundCustomerId));
-        }
-      }
-
-      const targetUpdate = {
-        historyLinkedAt: FieldValue.serverTimestamp(),
-        historyLinkedBookingCount: FieldValue.increment(bookingIds.length),
-        historyLinkedBy: 'boss'
-      };
-      if (linkedPhone && !/^09\d{8}$/.test(targetPhone)) {
-        targetUpdate.phone = linkedPhone;
-        targetUpdate.phoneVerified = false;
-        targetUpdate.phoneLinkedByBossAt = FieldValue.serverTimestamp();
-      }
-      transaction.set(firestore.collection('customers').doc(targetCustomerId), targetUpdate, { merge: true });
-      if (bindingRef) {
-        transaction.set(bindingRef, {
-          customerId: targetCustomerId,
-          phoneHash: bindingRef.id,
-          boundAt: FieldValue.serverTimestamp(),
-          source: 'boss_history_link'
-        }, { merge: true });
-      }
-      bookingSnapshots.forEach(snapshot => {
-        const update = {
-          custId: targetCustomerId,
-          customerAccountLinkedAt: FieldValue.serverTimestamp(),
-          customerAccountLinkedBy: 'boss',
-          _updated: new Date().toISOString()
-        };
-        if (linkedPhone) update.phone = linkedPhone;
-        transaction.set(snapshot.ref, update, { merge: true });
-      });
-
-      return {
-        targetCustomerId,
-        targetCustomerName: cleanString(target.name || targetCustomerId, 80),
-        linkedPhone,
-        linkedBookingCount: bookingSnapshots.length,
-        staleBindingReclaimed
-      };
-    });
-    return res.json({ ok: true, ...result });
-  } catch (error) {
-    if (error.status) return res.status(error.status).json({ error: error.publicMessage || '會員連結失敗' });
-    console.error('連結歷史紀錄失敗:', error.message);
-    return res.status(500).json({ error: '會員連結失敗，請稍後再試' });
-  }
-});
+// 歷史紀錄與舊客連結路由由 account-support-api 統一掛載。
 
 // ── 店長建立或修改優惠券活動──
 app.post('/api/admin/upsert-coupon-campaign', couponLimiter, async (req, res) => {
@@ -928,17 +822,22 @@ app.post('/api/admin/issue-coupon-bulk', couponLimiter, async (req, res) => {
 
 // ── 客人以活動碼領取優惠券：後端驗證帳號與每人限領一張──
 app.post('/api/coupons/claim', couponLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   if (!firestore) return res.status(503).json({ error: '優惠券服務暫時無法使用' });
   const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const password = String(body.password || '');
-  if (!password) return res.status(400).json({ error: '請重新登入後再領取優惠券' });
+  const password = typeof body.password === 'string' ? body.password : '';
+  const hasBearer = !!authSessionService.extractBearerToken(req, body);
+  if (!hasBearer && !password) return res.status(401).json({ error: '請重新登入後再領取優惠券' });
   try {
     const coupon = await issueCouponToCustomer({
       customerId: body.customerId,
       code: body.code,
       source: 'promo_code',
       issuedBy: 'customer',
-      password
+      password,
+      req,
+      body,
+      requireCustomerAuth: true
     });
     return res.json({ ok: true, coupon });
   } catch (error) {
@@ -950,37 +849,40 @@ app.post('/api/coupons/claim', couponLimiter, async (req, res) => {
 
 // ── 舊會員登入後補登手機：雙重確認、唯一綁定並發送一次性體驗券──
 app.post('/api/customers/complete-phone', couponLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   if (!firestore) return res.status(503).json({ error: '會員資料服務暫時無法使用' });
   const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const customerId = cleanDocumentId(body.customerId);
-  const password = String(body.password || '');
+  const password = typeof body.password === 'string' ? body.password : '';
+  const hasBearer = !!authSessionService.extractBearerToken(req, body);
+  const requestedCustomerId = cleanDocumentId(body.customerId);
   const phone = normalizePhone(body.phone);
   const phoneConfirm = normalizePhone(body.phoneConfirm);
-  if (!customerId || !password || password.length > 128) return res.status(400).json({ error: '會員登入資料不完整，請重新登入' });
+  if (!hasBearer && (!requestedCustomerId || !password || password.length > 128)) return res.status(401).json({ error: '會員登入資料不完整，請重新登入' });
   if (!/^09\d{8}$/.test(phone)) return res.status(400).json({ error: '請輸入正確的 09 開頭 10 碼手機號碼' });
   if (phone !== phoneConfirm) return res.status(400).json({ error: '兩次輸入的手機號碼不一致' });
   try {
     await ensureDefaultCouponCampaigns();
 
-    // 先檢查既有資料（包含舊版可能含空格或連字號的電話），再由 phoneBindings 防止同時重複綁定。
-    const customerList = await firestore.collection('customers').get();
-    const conflict = customerList.docs.find(snapshot => snapshot.id !== customerId && normalizePhone(snapshot.data().phone) === phone);
-    if (conflict) return res.status(409).json({ error: '此手機號碼已綁定其他會員，請聯絡店家協助確認' });
-
-    const customerRef = firestore.collection('customers').doc(customerId);
     const bindingRef = firestore.collection('phoneBindings').doc(phoneBindingDocumentId(phone));
     const campaignRef = firestore.collection('couponCampaigns').doc('NEW_MEMBER_BOWL90');
     const claimRef = firestore.collection('couponClaims').doc(couponClaimDocumentId('NEW_MEMBER_BOWL90', phone));
     const result = await firestore.runTransaction(async transaction => {
-      const customerSnapshot = await transaction.get(customerRef);
+      const verified = await authSessionService.authenticateInTx(transaction, {
+        req,
+        body,
+        expectedKind: 'customer',
+        legacyId: requestedCustomerId,
+        legacyPassword: password
+      });
+      const customerId = verified.id;
+      const customerRef = verified.ref;
+      const customer = verified.data;
+      const customerList = await transaction.get(firestore.collection('customers'));
       const bindingSnapshot = await transaction.get(bindingRef);
       const campaignSnapshot = await transaction.get(campaignRef);
       const claimSnapshot = await transaction.get(claimRef);
-      if (!customerSnapshot.exists) throw Object.assign(new Error('CUSTOMER_NOT_FOUND'), { status: 404, publicMessage: '找不到此會員帳號' });
-      const customer = customerSnapshot.data();
-      if (!customer.pw || !safeCodeEqual(password, customer.pw)) {
-        throw Object.assign(new Error('CUSTOMER_AUTH_FAILED'), { status: 403, publicMessage: '登入狀態已失效，請重新登入' });
-      }
+      const conflict = customerList.docs.find(snapshot => snapshot.id !== customerId && normalizePhone(snapshot.data().phone) === phone);
+      if (conflict) throw Object.assign(new Error('PHONE_ALREADY_BOUND'), { status: 409, publicMessage: '此手機號碼已綁定其他會員，請聯絡店家協助確認' });
       const currentPhone = normalizePhone(customer.phone);
       const isRetry = /^09\d{8}$/.test(currentPhone) && currentPhone === phone && !!customer.legacyPhoneCompletedAt;
       if (/^09\d{8}$/.test(currentPhone) && !isRetry) {
@@ -1083,122 +985,73 @@ app.post('/api/coupons/welcome-member', couponLimiter, async (req, res) => {
 
 // 帳號登入、店長救援與指定帳號重設統一由 account-support-api 處理。
 
-// ── 客人預約通知 ──
-app.post('/api/notify/new-booking', notificationLimiter, async (req, res) => {
-  let notice;
-  try {
-    notice = normalizeNotice(req.body);
-  } catch (error) {
-    return res.status(error.status || 400).json({ error: '通知資料格式不完整或超出限制' });
+// 舊版前端通知端點（過渡期相容停用：不再代發任意文字，也不再寄往 CUSTOMER_GROUP_ID）
+const DISABLE_LEGACY_NOTIFY = process.env.LINE_DISABLE_LEGACY_NOTIFY === 'true';
+
+app.post('/api/notify/new-booking', notificationLimiter, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (DISABLE_LEGACY_NOTIFY) {
+    return res.status(410).json({ ok: false, deprecated: true, error: '此舊版通知端點已停用，預約通知改由後端交易自動處理' });
   }
-  const { name, phone, svc, dur, date, time, price, note } = notice;
-  const sentAt = new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Taipei' });
-
-  const staffMsg = `【元氣堂】新預約通知 ${sentAt} 📋
-━━━━━━━━━━━━━
-客人：${name}
-電話：${phone}
-服務項目：${svc} ${dur}
-日期：${date} ${time}
-費用：NT$${price}
-${note ? '備註：' + note : ''}
-━━━━━━━━━━━━━
-請登入系統接案 👆`;
-
-  const custMsg = `【元氣堂】預約成功！✅
-━━━━━━━━━━━━━
-服務項目：${svc} ${dur}
-日期：${date} ${time}
-費用：NT$${price}
-━━━━━━━━━━━━━
-我們會盡快確認，敬請稍候
-如需修改請來電：0987-450-468`;
-
-  try {
-    const results = await Promise.all([
-      sendLineMsg(STAFF_GROUP_ID, staffMsg),
-      sendLineMsg(CUSTOMER_GROUP_ID, custMsg)
-    ]);
-    return res.json({ ok: true, sent: results.filter(result => result.sent).length });
-  } catch (error) {
-    return res.status(502).json({ error: 'LINE 通知傳送失敗，預約資料不受影響' });
-  }
+  return res.json({ ok: true, deprecated: true, sent: 0, message: '已停止瀏覽器代發，預約通知改由後端交易處理' });
 });
 
-// ── 員工接案通知 ──
-app.post('/api/notify/accepted', notificationLimiter, async (req, res) => {
-  let notice;
-  try {
-    notice = normalizeNotice(req.body);
-    if (!notice.empId || !notice.empName) throw Object.assign(new Error('INVALID_EMPLOYEE'), { status: 400 });
-  } catch (error) {
-    return res.status(error.status || 400).json({ error: '通知資料格式不完整或超出限制' });
+app.post('/api/notify/accepted', notificationLimiter, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (DISABLE_LEGACY_NOTIFY) {
+    return res.status(410).json({ ok: false, deprecated: true, error: '此舊版通知端點已停用，預約通知改由後端交易自動處理' });
   }
-  const { empId, empName, name, phone, svc, dur, date, time, price } = notice;
-  const sentAt = new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Taipei' });
-
-  const staffMsg = `【元氣堂後台】接案確認 ${sentAt} ✅
-━━━━━━━━━━━━━
-員工：${empName}（${empId}）已接案
-客人：${name} ／ ${phone}
-服務項目：${svc} ${dur}
-日期：${date} ${time}
-費用：NT$${price}
-━━━━━━━━━━━━━`;
-
-  const custMsg = `【元氣堂】您的預約已確認 🎉
-━━━━━━━━━━━━━
-服務項目：${svc} ${dur}
-日期：${date} ${time}
-費用：NT$${price}
-接待師傅：${empName}
-━━━━━━━━━━━━━
-請準時到場，期待為您服務！
-如有疑問：0987-450-468`;
-
-  try {
-    const results = await Promise.all([
-      sendLineMsg(STAFF_GROUP_ID, staffMsg),
-      sendLineMsg(CUSTOMER_GROUP_ID, custMsg)
-    ]);
-    return res.json({ ok: true, sent: results.filter(result => result.sent).length });
-  } catch (error) {
-    return res.status(502).json({ error: 'LINE 通知傳送失敗，接案資料不受影響' });
-  }
+  return res.json({ ok: true, deprecated: true, sent: 0, message: '已停止瀏覽器代發，預約通知改由後端交易處理' });
 });
 
-// ── LINE Webhook（拿 Group ID 用）──
-app.post('/webhook', (req, res) => {
-  if (!LINE_SECRET) return res.status(503).json({ error: 'LINE_CHANNEL_SECRET 尚未設定' });
-  if (!validLineSignature(req)) return res.status(401).json({ error: 'LINE 簽章驗證失敗' });
-  res.sendStatus(200);
-  const events = req.body && Array.isArray(req.body.events) ? req.body.events : [];
-  events.forEach(event => {
-    const src = event && event.source ? event.source : {};
-    if (src.type === 'group') {
-      console.log(LOG_LINE_SOURCE_IDS ? `GROUP ID: ${src.groupId}` : `收到群組事件（ID 尾碼：${String(src.groupId || '').slice(-6)}）`);
-    }
-    if (src.type === 'room') {
-      console.log(LOG_LINE_SOURCE_IDS ? `ROOM ID: ${src.roomId}` : `收到聊天室事件（ID 尾碼：${String(src.roomId || '').slice(-6)}）`);
-    }
-  });
-});
-
-// ── 查詢 Group ID（給老闆用）──
-app.get('/api/check-groups', (req, res) => {
+// 基礎設定狀態檢查（不揭露密鑰或收件人識別碼）
+app.get('/api/check-groups', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const settings = await lineNotificationService.readSettings().catch(() => ({ deliveryMode: 'dry_run', enabled: false }));
   res.json({
     staffGroupConfigured: !!STAFF_GROUP_ID,
-    customerGroupConfigured: !!CUSTOMER_GROUP_ID,
-    tokenSet: !!LINE_TOKEN
+    customerGroupDeprecated: true,
+    tokenSet: !!LINE_TOKEN,
+    secretSet: !!LINE_SECRET,
+    deliveryMode: settings.deliveryMode,
+    effectiveDeliveryMode: lineNotificationService.effectiveDeliveryModeFor(settings.deliveryMode),
+    notificationsEnabled: settings.enabled !== false
   });
 });
 
 installAccountSupportRoutes({
   app, service: accountSupportService,
-  loginLimiter, adminLimiter, recoveryLimiter
+  loginLimiter, readLimiter: sessionReadLimiter, adminLimiter, recoveryLimiter, registrationLimiter
 });
 
-installBookingCorrectionRoutes({app,service:createBookingCorrectionService({db:firestore,managementCode:BOSS_RECOVERY_CODE}),limiter:adminLimiter});
+installBookingCorrectionRoutes({
+  app,
+  service: createBookingCorrectionService({
+    db: firestore,
+    managementCode: BOSS_RECOVERY_CODE,
+    lineService: lineNotificationService,
+    authService: authSessionService
+  }),
+  limiter: adminLimiter
+});
+
+installBookingWriteRoutes({
+  app,
+  service: bookingWriteService,
+  readLimiter: sessionReadLimiter,
+  writeLimiter: bookingWriteLimiter
+});
+
+installLineRoutes({
+  app,
+  lineService: lineNotificationService,
+  accountSupportService,
+  db: firestore,
+  readLimiter: sessionReadLimiter,
+  customerLimiter: notificationLimiter,
+  adminLimiter,
+  webhookLimiter
+});
 
 app.use((error, req, res, next) => {
   if (error && error.message === 'CORS_ORIGIN_DENIED') {
@@ -1212,5 +1065,5 @@ app.use((error, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 3000;
-if(require.main===module)app.listen(PORT, () => console.log(`元氣堂後端啟動 port ${PORT}`));
-module.exports=app;
+if (require.main === module) app.listen(PORT, () => console.log(`元氣堂後端啟動 port ${PORT}`));
+module.exports = app;

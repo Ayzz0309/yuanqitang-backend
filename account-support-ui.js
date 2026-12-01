@@ -5,8 +5,12 @@ let accountSupportHistory = null;
 let accountSupportSaving = false;
 
 async function accountSupportRequest(path, payload) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (typeof cur !== 'undefined' && cur && cur.sessionToken) {
+    headers['Authorization'] = 'Bearer ' + cur.sessionToken;
+  }
   const response = await fetch(LINE_CONFIG.backendUrl + path, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    method: 'POST', headers, body: JSON.stringify(payload)
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -75,7 +79,7 @@ function openAccountPasswordReset(kind, id) {
   if (accountSupportSaving) return;
   if (!requireBoss('重設密碼')) return;
   const target = (kind === 'customer' ? customers : employees).find(row => row.id === id);
-  if (!target || !target.pw || (kind === 'employee' && target.role === 'boss')) { alert('請選擇已有登入帳號的客人或員工'); return; }
+  if (!target || !(target.hasLoginAccount || target.pw) || (kind === 'employee' && target.role === 'boss')) { alert('請選擇已有登入帳號的客人或員工'); return; }
   closeAccountSupport(); accountSupportTarget = { kind, id };
   const modal = accountSupportModal(), label = kind === 'customer' ? '客人' : '員工';
   document.getElementById('account-support-body').innerHTML = accountSupportTitle('重設' + label + '密碼')
@@ -106,10 +110,10 @@ async function submitAccountPasswordReset() {
   try {
     const result = await accountSupportRequest('/api/admin/reset-account-password', {
       kind: target.kind, targetId: target.id, password, passwordConfirm, recoveryCode,
-      actor: { id: cur.user.id, password: cur.user.pw }
+      actor: (typeof cur !== 'undefined' && cur && cur.sessionToken) ? { id: cur.user.id } : { id: cur.user.id, password: cur.user.pw }
     });
     const row = (target.kind === 'customer' ? customers : employees).find(item => item.id === target.id);
-    if (row) { row.pw = password; row.passwordRevision = result.passwordRevision; }
+    if (row) { row.hasLoginAccount = true; delete row.pw; row.passwordRevision = result.passwordRevision; }
     accountSupportSaving = false; closeAccountSupport();
     toast('已重設「' + result.name + '」的密碼，請通知本人使用新密碼登入', 'sys', '密碼重設完成');
     renderStaffContent();
@@ -131,25 +135,73 @@ async function openCustomerAccountHelp(key) {
   const original = buildCustomerRows().find(row => row.key === key);
   if (!original) return;
   let rows;
-  try { rows = await fbGetAll('customers'); }
+  try {
+    if (typeof cur !== 'undefined' && cur && cur.sessionToken && typeof fetchSessionDirectory === 'function') {
+      const dir = await fetchSessionDirectory();
+      rows = dir && Array.isArray(dir.customers) ? dir.customers : [];
+    } else {
+      rows = await fbGetAll('customers');
+    }
+  }
   catch (error) { alert('會員名單讀取失敗，請確認網路後再試'); return; }
   closeAccountSupport();
   const phone = customerPhoneKey(original.phone);
-  const candidates = rows.filter(row => row.pw && (customerPhoneKey(row.phone) === phone || !/^09\d{8}$/.test(customerPhoneKey(row.phone))));
-  accountSupportHistory = { bookingIds: original.books.map(row => row.id) };
+  const isLegacyAccount = !!(original.account && !(original.account.hasLoginAccount || original.account.pw));
+  const candidates = rows.filter(row => (row.hasLoginAccount || row.pw) && (customerPhoneKey(row.phone) === phone || !/^09\d{8}$/.test(customerPhoneKey(row.phone))));
+  accountSupportHistory = {
+    bookingIds: original.books.map(row => row.id),
+    legacyCustomerId: isLegacyAccount ? original.account.id : ''
+  };
+  const claimFormHtml = isLegacyAccount
+    ? '<div style="margin-bottom:14px;padding:12px;background:#f7f5fd;border:1px solid var(--border);border-radius:12px">'
+      + '<div style="font-size:13px;font-weight:700;color:var(--pu);margin-bottom:6px">方式一：核對本人後直接開通此舊客登入密碼</div>'
+      + '<div style="font-size:12px;color:var(--text2);line-height:1.7;margin-bottom:8px">為避免僅憑手機號碼被他人認領，舊客紀錄須由店長核對本人後設定初始密碼，開通後保留原消費紀錄與優惠券。</div>'
+      + '<form onsubmit="event.preventDefault();submitClaimLegacyCustomer()">'
+      + '<div class="fg"><label class="flbl" for="legacy-claim-phone">核對手機號碼</label><input id="legacy-claim-phone" class="finp" type="tel" value="' + esc(original.phone || '') + '" placeholder="09xxxxxxxx" required></div>'
+      + '<div class="fg"><label class="flbl" for="legacy-claim-pw">設定初始密碼（6–128 位）</label><input id="legacy-claim-pw" class="finp" type="password" required minlength="6" maxlength="128" autocomplete="new-password"></div>'
+      + '<div class="fg"><label class="flbl" for="legacy-claim-pw2">再輸入一次初始密碼</label><input id="legacy-claim-pw2" class="finp" type="password" required minlength="6" maxlength="128" autocomplete="new-password"></div>'
+      + '<div class="fg"><label class="flbl" for="legacy-claim-code">店長管理碼</label><input id="legacy-claim-code" class="finp" type="password" required autocomplete="off"></div>'
+      + '<div id="legacy-claim-error" role="alert" style="font-size:12px;color:var(--red);line-height:1.8;margin-bottom:8px"></div>'
+      + '<button id="legacy-claim-save" type="submit" class="auth-submit">店長核對並開通舊客登入</button></form></div>'
+    : '';
   const modal = accountSupportModal();
   document.getElementById('account-support-body').innerHTML = accountSupportTitle('會員帳號與歷史紀錄')
     + '<div style="font-size:13px;line-height:1.9;margin-bottom:14px"><strong>' + esc(original.name) + '</strong> ・ ' + esc(original.phone || '未留手機') + '<br>'
-    + (original.account && original.account.pw ? '此客人已有登入帳號，可將尚未歸戶的紀錄連結到本人帳號。' : '這筆是現場或歷史資料，本身沒有登入密碼。請客人先使用本人手機完成註冊，再回到這裡連結歷史紀錄。')
+    + (original.account && (original.account.hasLoginAccount || original.account.pw) ? '此客人已有登入帳號，可將尚未歸戶的紀錄連結到本人帳號。' : '這筆是尚無登入密碼的現場或舊客資料，禁止客人僅憑手機直接認領。請由店長核對身分後選擇開通登入或連結至既有會員帳號。')
     + '<br>連結只調整紀錄所屬帳號，不會更改消費金額，也不會自動發放優惠券。</div>'
-    + (candidates.length ? '<form onsubmit="event.preventDefault();submitCustomerHistoryLink()"><div class="fg"><label class="flbl" for="account-history-target">核對要連結的會員帳號</label><select id="account-history-target" class="finp"><option value="">請選擇並核對本人帳號</option>'
+    + claimFormHtml
+    + (candidates.length ? '<form onsubmit="event.preventDefault();submitCustomerHistoryLink()"><div style="font-size:13px;font-weight:700;color:var(--pu);margin-bottom:6px">' + (isLegacyAccount ? '方式二：連結並合併至既有登入會員帳號' : '連結歷史紀錄至本人帳號') + '</div><div class="fg"><label class="flbl" for="account-history-target">核對要連結的會員帳號</label><select id="account-history-target" class="finp"><option value="">請選擇並核對本人帳號</option>'
       + candidates.map(row => '<option value="' + esc(row.id) + '">' + esc(row.name) + ' ・ ' + esc(row.phone || '未留手機') + ' ・ ' + esc(row.id) + '</option>').join('') + '</select></div>'
       + managementCodeHelpHtml() + '<div class="fg"><label class="flbl" for="account-history-code">店長管理碼</label><input id="account-history-code" class="finp" type="password" required autocomplete="off"></div>'
       + '<div id="account-history-error" role="alert" style="font-size:12px;color:var(--red);line-height:1.8;margin-bottom:12px"></div>'
       + '<button id="account-history-save" type="submit" class="auth-submit">確認連結歷史紀錄</button></form>'
-      : '<div style="padding:12px;background:var(--pu-pale);font-size:13px;line-height:1.8;border-radius:10px">目前沒有可連結的本人登入帳號。請先完成註冊；勿刪除原有歷史紀錄。</div>');
+      : (isLegacyAccount ? '' : '<div style="padding:12px;background:var(--pu-pale);font-size:13px;line-height:1.8;border-radius:10px">目前沒有可連結的本人登入帳號；勿刪除原有歷史紀錄。</div>'));
   modal.classList.remove('hidden');
   document.getElementById('account-support-body').scrollTop = 0;
+}
+async function submitClaimLegacyCustomer() {
+  if (!requireBoss('開通舊客登入帳號') || !accountSupportHistory || !accountSupportHistory.legacyCustomerId || accountSupportSaving) return;
+  const phone = document.getElementById('legacy-claim-phone').value;
+  const password = document.getElementById('legacy-claim-pw').value;
+  const passwordConfirm = document.getElementById('legacy-claim-pw2').value;
+  const recoveryCode = document.getElementById('legacy-claim-code').value;
+  const error = document.getElementById('legacy-claim-error');
+  if (!recoveryCode.trim()) { error.textContent = '請輸入店長管理碼'; return; }
+  if (password.length < 6 || password.length > 128) { error.textContent = '新密碼長度需為 6–128 位'; return; }
+  if (password !== passwordConfirm) { error.textContent = '兩次密碼不一致'; return; }
+  const button = document.getElementById('legacy-claim-save');
+  accountSupportSaving = true; button.disabled = true; button.textContent = '開通中…'; error.textContent = '';
+  try {
+    await accountSupportRequest('/api/admin/claim-legacy-customer', {
+      legacyCustomerId: accountSupportHistory.legacyCustomerId,
+      phone, password, passwordConfirm, recoveryCode,
+      actor: (typeof cur !== 'undefined' && cur && cur.sessionToken) ? { id: cur.user.id } : { id: cur.user.id, password: cur.user.pw }
+    });
+    accountSupportSaving = false; closeAccountSupport();
+    toast('已核對並開通舊客登入帳號，請通知本人使用新密碼登入', 'sys', '開通完成');
+    await loadAllData(); renderStaffContent();
+  } catch (err) { if (error.isConnected) error.textContent = err.message || '開通失敗，請稍後再試'; else alert(err.message || '開通後讀取失敗'); }
+  finally { accountSupportSaving = false; if (button.isConnected) { button.disabled = false; button.textContent = '店長核對並開通舊客登入'; } }
 }
 async function submitCustomerHistoryLink() {
   if (!requireBoss('連結歷史紀錄') || !accountSupportHistory || accountSupportSaving) return;
@@ -158,12 +210,14 @@ async function submitCustomerHistoryLink() {
   const error = document.getElementById('account-history-error');
   if (!targetCustomerId || !recoveryCode.trim()) { error.textContent = '請選擇本人帳號並輸入店長管理碼'; return; }
   const bookingIds = accountSupportHistory.bookingIds;
+  const legacyCustomerId = accountSupportHistory.legacyCustomerId || '';
   if (bookingIds.length > 100) { error.textContent = '歷史紀錄超過單次上限 100 筆，請聯絡網站管理者分批處理'; return; }
   const button = document.getElementById('account-history-save');
   accountSupportSaving = true; button.disabled = true; button.textContent = '連結中…'; error.textContent = '';
   try {
     await accountSupportRequest('/api/admin/link-customer-history', {
-      targetCustomerId, bookingIds, recoveryCode, actor: { id: cur.user.id, password: cur.user.pw }
+      targetCustomerId, legacyCustomerId, bookingIds, recoveryCode,
+      actor: (typeof cur !== 'undefined' && cur && cur.sessionToken) ? { id: cur.user.id } : { id: cur.user.id, password: cur.user.pw }
     });
     accountSupportSaving = false; closeAccountSupport();
     toast('歷史紀錄已連結到會員帳號', 'sys', '連結完成');

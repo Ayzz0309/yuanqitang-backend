@@ -1,0 +1,42 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 階段 4 最終收緊規則（完成密碼遷移、部署 v2.2.2 新前端並驗證營業穩定後套用）：
+    // 1. bookings、bedLocks、employees、customers 全面禁止瀏覽器直接讀寫。
+    //    客人透過 Bearer Session 呼叫 /api/bookings/mine 讀取本人預約，透過 /api/bookings/availability 取得去識別化可用狀態。
+    //    員工透過 Bearer Session 呼叫 /api/bookings/staff-list 與 /api/auth/directory。
+    // 2. 全部私密身分集合與 LINE 私有集合全面拒絕瀏覽器讀寫。
+
+    match /employees/{employeeId} { allow read, write: if false; }
+    match /customers/{id} { allow read, write: if false; }
+    match /bookings/{id} { allow read, write: if false; }
+    match /bedLocks/{id} { allow read, write: if false; }
+
+    match /bookingCorrections/{id} { allow read, write: if false; }
+    match /accountCredentials/{id} { allow read, write: if false; }
+    match /authSessions/{id} { allow read, write: if false; }
+    match /accountResets/{id} { allow read, write: if false; }
+    match /lineBindings/{id} { allow read, write: if false; }
+    match /lineUserIndex/{id} { allow read, write: if false; }
+    match /lineLinkSessions/{id} { allow read, write: if false; }
+    match /lineLinkNonces/{id} { allow read, write: if false; }
+    match /lineNotificationJobs/{id} { allow read, write: if false; }
+    match /lineWebhookEvents/{id} { allow read, write: if false; }
+    match /lineSettings/{id} { allow read, write: if false; }
+    match /lineQuotaCache/{id} { allow read, write: if false; }
+
+    match /couponCampaigns/{code} {
+      allow read: if true;
+      allow create, update, delete: if false;
+    }
+    match /couponClaims/{claimId} { allow read, write: if false; }
+    match /phoneBindings/{phoneHash} { allow read, write: if false; }
+    match /clocks/{id} { allow read, write: if true; }
+    match /settings/{id} { allow read, write: if true; }
+    match /schedules/{id} { allow read, write: if true; }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

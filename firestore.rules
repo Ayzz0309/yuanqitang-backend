@@ -1,69 +1,72 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // 員工帳號只能由 Render 後端的 Firebase Admin 建立。
-    // 既有前端仍會讀取及更新員工案件資料，因此暫時保留 read/update。
+    // 階段 1 至 3 相容規則：
+    // 1. 立即禁止瀏覽器存取私密密碼集合（accountCredentials）、登入 Session（authSessions）與全部 LINE 私有集合。
+    // 2. 過渡期暫保留 employees／customers／bookings 的相容讀寫，避免舊裝置快取或現場打單中斷。
+    // 3. 密碼與遷移欄位保護：禁止前端偽造 hasLoginAccount、authMigratedAt、passwordRevision 與 LINE 狀態欄位。
+    // 4. 完成批次密碼遷移（npm run migrate:auth -- --apply）並驗證新前端後，進入階段 4 套用 firestore.rules.strict。
+
     match /employees/{employeeId} {
       allow read: if true;
-      // 過渡期仍允許既有前端寫入打卡關聯資料，但禁止自行改成老闆或換帳號 ID。
       allow update: if request.resource.data.role == resource.data.role
                     && request.resource.data.id == resource.data.id
-                    && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pw', 'passwordRevision', 'passwordResetAt', 'passwordResetBy']);
+                    && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                        'pw', 'hasLoginAccount', 'authMigratedAt',
+                        'passwordRevision', 'passwordResetAt', 'passwordResetBy'
+                      ]);
       allow create, delete: if false;
     }
 
-    // v2.1.7 過渡規則：既有前端仍直接存取下列集合。
-    // 完成 Firebase Authentication 帳號遷移後，應改為依角色限制讀寫。
     match /bookings/{id} {
       allow read: if true;
       allow create: if request.resource.data.status in ['new', 'accepted']
-                    && !request.resource.data.keys().hasAny(['correctionRevision', 'lastCorrection']);
-      // 已完成單據由店長管理碼驗證後的 Admin API 更正；稽核欄位不可由前端偽造。
+                    && !request.resource.data.keys().hasAny(['correctionRevision', 'lastCorrection', 'notificationVersion']);
       allow update: if resource.data.status != 'done'
-                    && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['correctionRevision', 'lastCorrection']);
+                    && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['correctionRevision', 'lastCorrection', 'notificationVersion']);
       allow delete: if false;
     }
-    match /bookingCorrections/{id} {
-      allow read, write: if false;
-    }
+
+    match /bookingCorrections/{id} { allow read, write: if false; }
+
     match /customers/{id} {
-      // 客人帳號刪除只能由 Render 後端執行，避免前端誤刪。
-      // 預約與優惠券鎖定目前仍由既有前端交易更新。
       allow read, create: if true;
-      // 已有登入帳號的密碼只能由店長驗證後的後端重設；現場資料仍可首次註冊。
-      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['passwordRevision', 'passwordResetAt', 'passwordResetBy'])
+      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                        'hasLoginAccount', 'authMigratedAt',
+                        'passwordRevision', 'passwordResetAt', 'passwordResetBy',
+                        'lineBound', 'lineFollowStatus', 'lineNotifyEnabled', 'lineReminderEnabled', 'lineBoundAt'
+                      ])
                     && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['pw'])
                         || !resource.data.keys().hasAny(['pw']) || resource.data.pw == null || resource.data.pw == '');
       allow delete: if false;
     }
-    match /accountResets/{id} {
-      // 密碼重設紀錄只有後端 Admin 可寫入及讀取，不儲存密碼或管理碼。
-      allow read, write: if false;
-    }
+
+    match /accountCredentials/{id} { allow read, write: if false; }
+    match /authSessions/{id} { allow read, write: if false; }
+    match /accountResets/{id} { allow read, write: if false; }
+
+    match /lineBindings/{id} { allow read, write: if false; }
+    match /lineUserIndex/{id} { allow read, write: if false; }
+    match /lineLinkSessions/{id} { allow read, write: if false; }
+    match /lineLinkNonces/{id} { allow read, write: if false; }
+    match /lineNotificationJobs/{id} { allow read, write: if false; }
+    match /lineWebhookEvents/{id} { allow read, write: if false; }
+    match /lineSettings/{id} { allow read, write: if false; }
+    match /lineQuotaCache/{id} { allow read, write: if false; }
+
     match /couponCampaigns/{code} {
-      // 活動內容可公開讀取；建立、修改與停用只走 Render Admin API。
       allow read: if true;
       allow create, update, delete: if false;
     }
-    match /couponClaims/{claimId} {
-      // 防止刪除帳號後用同一手機重複領取；只允許 Render Admin API 存取。
+    match /couponClaims/{claimId} { allow read, write: if false; }
+    match /phoneBindings/{phoneHash} { allow read, write: if false; }
+    match /clocks/{id} { allow read, write: if true; }
+    match /settings/{id} { allow read, write: if true; }
+    match /schedules/{id} { allow read, write: if true; }
+    match /bedLocks/{id} { allow read, write: if true; }
+
+    match /{document=**} {
       allow read, write: if false;
-    }
-    match /phoneBindings/{phoneHash} {
-      // 舊會員補登手機時的唯一綁定索引，只允許 Render Admin API 存取。
-      allow read, write: if false;
-    }
-    match /clocks/{id} {
-      allow read, write: if true;
-    }
-    match /settings/{id} {
-      allow read, write: if true;
-    }
-    match /schedules/{id} {
-      allow read, write: if true;
-    }
-    match /bedLocks/{id} {
-      allow read, write: if true;
     }
   }
 }
