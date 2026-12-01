@@ -1,42 +1,22 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /employees/{employeeId} {
-      allow read: if true;
-      allow update: if request.resource.data.role == resource.data.role
-                    && request.resource.data.id == resource.data.id
-                    && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pw', 'passwordRevision', 'passwordResetAt', 'passwordResetBy']);
-      allow create, delete: if false;
-    }
+    // 階段 4 收緊規則（須在完成 npm run migrate:auth -- --apply、部署新前端並驗證預約／打單／切單穩定後套用）：
+    // 1. employees 與 customers 全面禁止瀏覽器直接讀寫，改由帶 Bearer Session 的 /api/auth/directory 與 /api/auth/me 依角色提供。
+    // 2. bookings 全面禁止瀏覽器直接寫入（建立、接案、改期、取消、婉拒、打單、加時、切單皆走後端 Admin 交易）。
+    // 3. 全部私密身分集合與 LINE 私有集合全面拒絕瀏覽器讀寫。
 
-    // 階段 4 收緊規則：
-    // 新建預約、接案、改期、取消、婉拒與改單全部改走 Render 後端 Admin 交易。
-    // 暫僅允許現場打單、加時與切單（startTime/endTime/extraMins/finalPrice/status -> done）於既有前端執行。
+    match /employees/{employeeId} { allow read, write: if false; }
+    match /customers/{id} { allow read, write: if false; }
+
     match /bookings/{id} {
       allow read: if true;
-      allow create, delete: if false;
-      allow update: if resource.data.status == 'accepted'
-                    && request.resource.data.status in ['accepted', 'done']
-                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                        'startTime', 'startTimestamp', 'startDateKey',
-                        'endTime', 'endTimestamp', 'actualElapsedMins',
-                        'extraMins', 'finalPrice', 'status', 'coupon', 'couponStatus', '_updated'
-                      ]);
+      allow create, update, delete: if false;
     }
 
     match /bookingCorrections/{id} { allow read, write: if false; }
-
-    match /customers/{id} {
-      allow read, create: if true;
-      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-                        'passwordRevision', 'passwordResetAt', 'passwordResetBy',
-                        'lineBound', 'lineFollowStatus', 'lineNotifyEnabled', 'lineReminderEnabled', 'lineBoundAt'
-                      ])
-                    && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['pw'])
-                        || !resource.data.keys().hasAny(['pw']) || resource.data.pw == null || resource.data.pw == '');
-      allow delete: if false;
-    }
-
+    match /accountCredentials/{id} { allow read, write: if false; }
+    match /authSessions/{id} { allow read, write: if false; }
     match /accountResets/{id} { allow read, write: if false; }
     match /lineBindings/{id} { allow read, write: if false; }
     match /lineUserIndex/{id} { allow read, write: if false; }

@@ -30,9 +30,13 @@ let bossLineRecoveryCodeCache = '';
 })();
 
 async function lineApiRequest(path, payload) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (typeof cur !== 'undefined' && cur && cur.sessionToken) {
+    headers['Authorization'] = 'Bearer ' + cur.sessionToken;
+  }
   const response = await fetch(LINE_CONFIG.backendUrl + path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(payload || {})
   });
   const result = await response.json().catch(() => ({}));
@@ -50,8 +54,38 @@ async function lineApiRequest(path, payload) {
 }
 
 function lineCurrentActor() {
-  if (!cur || !cur.user) return null;
+  if (typeof cur === 'undefined' || !cur || !cur.user) return null;
+  if (cur.sessionToken) return { id: cur.user.id };
   return { id: cur.user.id, password: cur.user.pw || '' };
+}
+
+async function fetchSessionDirectory() {
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken) return null;
+  return lineApiRequest('/api/auth/directory', {});
+}
+
+async function revokeServerSessionOnLogout() {
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken) return;
+  try {
+    await lineApiRequest('/api/auth/logout', {});
+  } catch (e) {
+    // Ignore logout revocation errors
+  }
+}
+
+async function verifyActiveServerSession() {
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || !cur.user) return;
+  try {
+    const res = await lineApiRequest('/api/auth/me', {});
+    if (res && res.account) {
+      cur.user = { ...cur.user, ...res.account };
+    }
+  } catch (e) {
+    if (e && e.status === 401 && typeof logout === 'function') {
+      alert(e.message || '登入狀態已失效或密碼已變更，請重新登入。');
+      logout();
+    }
+  }
 }
 
 function lineJobStatusLabel(status) {
@@ -94,9 +128,11 @@ function formatIsoTaipei(iso) {
 }
 
 async function refreshCustomerLineStatus() {
-  if (!cur || cur.type !== 'cust' || !cur.user || !cur.user.pw) return null;
+  if (!cur || cur.type !== 'cust' || !cur.user || (!cur.sessionToken && !cur.user.pw)) return null;
   try {
-    const res = await lineApiRequest('/api/line/binding/status', {
+    const res = await lineApiRequest('/api/line/binding/status', cur.sessionToken ? {
+      customerId: cur.user.id
+    } : {
       customerId: cur.user.id,
       password: cur.user.pw
     });
@@ -169,7 +205,7 @@ function renderCustomerLineCard(errorMsg) {
 async function updateCustomerLinePref(field, checked) {
   if (!cur || cur.type !== 'cust' || !cur.user) return;
   try {
-    const payload = { customerId: cur.user.id, password: cur.user.pw };
+    const payload = cur.sessionToken ? { customerId: cur.user.id } : { customerId: cur.user.id, password: cur.user.pw };
     payload[field] = !!checked;
     const res = await lineApiRequest('/api/line/binding/preferences', payload);
     if (customerLineStatusCache) {
@@ -188,7 +224,9 @@ async function unbindCustomerLine() {
   if (!cur || cur.type !== 'cust' || !cur.user) return;
   if (!confirm('確定解除 LINE 通知綁定？解除後將立即停止傳送預約通知與到店提醒，原有預約資料不受影響。')) return;
   try {
-    await lineApiRequest('/api/line/binding/unbind', {
+    await lineApiRequest('/api/line/binding/unbind', cur.sessionToken ? {
+      customerId: cur.user.id
+    } : {
       customerId: cur.user.id,
       password: cur.user.pw
     });
@@ -252,7 +290,7 @@ async function confirmLineAccountLink() {
   try {
     const res = await lineApiRequest('/api/line/binding/prepare-link', {
       customerId: cur.user.id,
-      password: cur.user.pw,
+      ...(cur.sessionToken ? {} : { password: cur.user.pw }),
       handoffId: pendingLineBindHandoff,
       confirmConsent: true
     });
@@ -357,7 +395,8 @@ function renderBossLineDashboardShell() {
     + '<button type="button" class="mini-btn" onclick="loadBossLineDashboard(false)">重新整理</button>'
     + '</div>'
     + '<div style="margin:0 .9rem 1rem;background:#fff;border:1.5px solid ' + (set.enabled ? '#06c755' : 'var(--border)') + ';border-radius:14px;padding:1rem;font-size:12px;line-height:1.85">'
-    + '<div><strong>目前投遞模式：</strong>' + esc(lineDeliveryModeLabel(set.deliveryMode)) + ' ｜ <strong>通知總開關：</strong>' + (set.enabled ? '<span style="color:var(--green)">開啟</span>' : '<span style="color:var(--red)">已關閉（不影響店內預約）</span>') + '</div>'
+    + (set.envDryRunLocked ? '<div style="margin-bottom:8px;padding:8px 10px;border-radius:8px;background:#fff8e0;border:1px solid #ffe082;color:#7a5a00;font-size:12px;font-weight:700">Render 環境變數 LINE_DELIVERY_MODE 目前鎖定為 dry_run（強制停發），即使資料庫設為 live 也不會實際推播。</div>' : '')
+    + '<div><strong>實際生效模式：</strong>' + esc(lineDeliveryModeLabel(set.effectiveDeliveryMode || set.deliveryMode)) + '（資料庫設定：' + esc(lineDeliveryModeLabel(set.deliveryMode)) + '） ｜ <strong>通知總開關：</strong>' + (set.enabled ? '<span style="color:var(--green)">開啟</span>' : '<span style="color:var(--red)">已關閉（不影響店內預約）</span>') + '</div>'
     + '<div><strong>Webhook 最近成功時間：</strong>' + esc(formatIsoTaipei(set.lastWebhookSuccessAt)) + '</div>'
     + '<div><strong>Webhook 網址：</strong><code>' + esc(cfg.webhookUrl || '') + '</code></div>'
     + '<div><strong>環境金鑰狀態：</strong>Token ' + (cfg.tokenConfigured ? '已設' : '未設') + ' ／ Secret ' + (cfg.secretConfigured ? '已設' : '未設') + ' ／ 正式店員群 ' + (cfg.staffGroupConfigured ? '已設' : '未設') + ' ／ 測試群 ' + (cfg.testStaffGroupConfigured ? '已設' : '未設') + '</div>'

@@ -4,17 +4,12 @@ const crypto = require('node:crypto');
 const C = require('./booking-correction');
 const staffSchedule = require('./therapist-schedule');
 const catalog = require('./service-catalog');
+const { createAuthSessionService } = require('./auth-session-service');
 
 const TAIPEI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
 function fail(status, code, message) {
   return Object.assign(new Error(code), { status, code, publicMessage: message });
-}
-
-function safeEqual(a, b) {
-  const left = Buffer.from(String(a || ''), 'utf8');
-  const right = Buffer.from(String(b || ''), 'utf8');
-  return right.length > 0 && left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
 function cleanId(value, maxLength = 100) {
@@ -54,6 +49,11 @@ function taipeiClockString(ms) {
   return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
 }
 
+function taipeiDateKey(ms) {
+  const d = new Date(ms + TAIPEI_OFFSET_MS);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
 function displayDateFromKey(dateKey) {
   const parts = String(dateKey || '').split('-');
   return parts.length === 3 ? `${Number(parts[1])}/${Number(parts[2])}` : String(dateKey || '');
@@ -63,6 +63,12 @@ function bookingInterval(b, buffer) {
   const start = timeToMinutes(b.startTime || b.time);
   const dur = C.bookingMinutes(b) + Number(b.extraMins || 0);
   return { start, end: start + dur + buffer };
+}
+
+function bookingPayablePrice(b) {
+  const payable = b && b.payablePrice !== undefined ? Number(b.payablePrice)
+    : Math.max(0, Number(b && b.price || 0) - Number(b && b.discountAmount || 0));
+  return Number.isFinite(payable) && payable >= 0 ? payable : 0;
 }
 
 function couponWalletKey(item, index) {
@@ -76,7 +82,9 @@ function employeeTherapistId(employee) {
   return found ? found.id : null;
 }
 
-function createBookingWriteService({ db, lineService = null, clock = Date.now }) {
+function createBookingWriteService({ db, lineService = null, authService = null, clock = Date.now }) {
+  const auth = authService || createAuthSessionService({ db, clock });
+
   function requireDb() {
     if (!db) throw fail(503, 'DATABASE_UNAVAILABLE', '預約寫入服務尚未連線');
   }
@@ -87,35 +95,13 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
     return Number.isFinite(configured) ? Math.max(0, Math.min(120, configured)) : 10;
   }
 
-  async function verifyCustomer(tx, actor) {
-    if (!actor || !cleanId(actor.id) || typeof actor.password !== 'string' || !actor.password || actor.password.length > 128) {
-      throw fail(403, 'CUSTOMER_AUTH_REQUIRED', '請先登入會員帳號');
-    }
-    const ref = db.collection('customers').doc(cleanId(actor.id));
-    const snap = await tx.get(ref);
-    if (!snap.exists) throw fail(404, 'CUSTOMER_NOT_FOUND', '找不到此會員帳號');
-    const data = snap.data();
-    if (!data.pw || !safeEqual(actor.password, data.pw)) {
-      throw fail(403, 'CUSTOMER_AUTH_FAILED', '會員登入已失效，請重新登入');
-    }
-    return { id: snap.id, data, ref };
+  async function verifyCustomer(tx, body, req = null) {
+    return auth.authenticateInTx(tx, { req, body, actor: body && body.actor, expectedKind: 'customer' });
   }
 
-  async function verifyEmployee(tx, actor, allowedRoles = ['boss', 'manager', 'staff']) {
-    if (!actor || !cleanId(actor.id) || typeof actor.password !== 'string' || !actor.password || actor.password.length > 128) {
-      throw fail(403, 'EMPLOYEE_AUTH_REQUIRED', '請先登入員工帳號');
-    }
-    const ref = db.collection('employees').doc(cleanId(actor.id));
-    const snap = await tx.get(ref);
-    if (!snap.exists) throw fail(403, 'EMPLOYEE_AUTH_FAILED', '員工登入已失效，請重新登入');
-    const data = snap.data();
-    if (!data.pw || !safeEqual(actor.password, data.pw)) {
-      throw fail(403, 'EMPLOYEE_AUTH_FAILED', '員工登入已失效，請重新登入');
-    }
-    if (!allowedRoles.includes(data.role)) {
-      throw fail(403, 'ROLE_DENIED', '此帳號沒有執行這項操作的權限');
-    }
-    return { id: snap.id, data, ref, name: cleanText(data.name || snap.id, 80), role: data.role };
+  async function verifyEmployee(tx, body, allowedRoles = ['boss', 'manager', 'staff'], req = null) {
+    const verified = await auth.authenticateInTx(tx, { req, body, actor: body && body.actor, expectedKind: 'employee', allowedRoles });
+    return { ...verified, name: cleanText((verified.data && verified.data.name) || verified.id, 80) };
   }
 
   async function checkBedConflictAndPrepare(tx, { booking, previousBooking = null, force = false, releaseOnly = false, buffer }) {
@@ -211,7 +197,7 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
     return items;
   }
 
-  async function createCustomerBooking(body = {}) {
+  async function createCustomerBooking(body = {}, req = null) {
     requireDb();
     const bInput = body.booking && typeof body.booking === 'object' ? body.booking : body;
     const bookingId = cleanId(bInput.id || `B${clock().toString(36).toUpperCase()}`, 60);
@@ -226,7 +212,7 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
     }
 
     const result = await db.runTransaction(async tx => {
-      const customer = await verifyCustomer(tx, body.actor);
+      const customer = await verifyCustomer(tx, body, req);
       const bookingRef = db.collection('bookings').doc(bookingId);
       const existingSnap = await tx.get(bookingRef);
       if (existingSnap.exists) throw fail(409, 'BOOKING_EXISTS', '此預約編號已存在，請重新送出');
@@ -349,7 +335,7 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
     return result;
   }
 
-  async function createManualBooking(body = {}) {
+  async function createManualBooking(body = {}, req = null) {
     requireDb();
     const bInput = body.booking && typeof body.booking === 'object' ? body.booking : body;
     const bookingId = cleanId(bInput.id || `B${clock().toString(36).toUpperCase()}M`, 60);
@@ -364,7 +350,7 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
     }
 
     const result = await db.runTransaction(async tx => {
-      const actor = await verifyEmployee(tx, body.actor, ['boss', 'manager']);
+      const actor = await verifyEmployee(tx, body, ['boss', 'manager'], req);
       const bookingRef = db.collection('bookings').doc(bookingId);
       const existingSnap = await tx.get(bookingRef);
       if (existingSnap.exists) throw fail(409, 'BOOKING_EXISTS', '此預約編號已存在');
@@ -377,8 +363,9 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
       const explicitMemberId = cleanId(bInput.memberCustomerId || '');
       if (explicitMemberId && explicitMemberId !== 'MANUAL') {
         const mSnap = await tx.get(db.collection('customers').doc(explicitMemberId));
-        if (mSnap.exists && mSnap.data().pw) {
-          verifiedCustId = mSnap.id;
+        if (mSnap.exists) {
+          const hasCred = await auth.hasStoredLoginCredential(tx, 'customer', explicitMemberId, mSnap.data());
+          if (hasCred) verifiedCustId = mSnap.id;
         }
       }
 
@@ -395,6 +382,51 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
         if (matched) {
           acceptEmpId = matched.id;
           acceptEmpName = cleanText(matched.data().name || matched.id, 80);
+        }
+      }
+
+      let customerWrite = null;
+      let wasMember = false;
+      if (bInput.syncCustomerRecord === true && storedPhone) {
+        const allCustomers = await tx.get(db.collection('customers'));
+        const matchedDoc = (allCustomers.docs || []).find(d => normalizePhone(d.data() && d.data().phone) === normalizePhone(storedPhone));
+        const nowIsoForCust = new Date(clock()).toISOString();
+        if (matchedDoc) {
+          const curCust = matchedDoc.data() || {};
+          wasMember = curCust.isMember === true;
+          const nextBookCount = (Number(curCust.bookCount) || 0) + 1;
+          const updatedCust = {
+            ...curCust,
+            bookCount: nextBookCount,
+            ...(nextBookCount >= 3 ? { isVip: true } : {}),
+            ...(bInput.isMember === true ? {
+              isMember: true,
+              memberSince: wasMember ? (curCust.memberSince || nowIsoForCust) : nowIsoForCust,
+              phone: storedPhone,
+              phoneVerified: curCust.phoneVerified === true
+            } : {}),
+            _updated: nowIsoForCust
+          };
+          customerWrite = { ref: db.collection('customers').doc(matchedDoc.id), id: matchedDoc.id, data: updatedCust };
+        } else {
+          const newCustId = `C${clock().toString(36).toUpperCase()}`;
+          const newCust = {
+            id: newCustId,
+            name,
+            phone: storedPhone,
+            lineId: cleanText(bInput.lineId || '', 80),
+            coupons: [],
+            accountType: 'manual',
+            hasLoginAccount: false,
+            bookCount: 1,
+            isNew: true,
+            isMember: bInput.isMember === true,
+            memberSince: bInput.isMember === true ? nowIsoForCust : null,
+            phoneVerified: false,
+            createdAt: nowIsoForCust,
+            _updated: nowIsoForCust
+          };
+          customerWrite = { ref: db.collection('customers').doc(newCustId), id: newCustId, data: newCust };
         }
       }
 
@@ -451,24 +483,31 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
         : null;
 
       tx.set(bookingRef, savedBooking);
+      if (customerWrite) tx.set(customerWrite.ref, customerWrite.data);
       writeBeds();
       writeStaff();
       const noticeMeta = preparedNotice ? lineService.writeBookingNotifications(tx, preparedNotice) : { enqueuedJobKeys: [] };
 
-      return { booking: savedBooking, notificationJobs: noticeMeta.enqueuedJobKeys };
+      let safeCustomer = null;
+      if (customerWrite) {
+        const { pw, ...rest } = customerWrite.data;
+        safeCustomer = { id: customerWrite.id, ...rest };
+      }
+
+      return { booking: savedBooking, customer: safeCustomer, wasMember, notificationJobs: noticeMeta.enqueuedJobKeys };
     });
 
     if (lineService && result.notificationJobs.length > 0) lineService.triggerImmediateDrain();
     return result;
   }
 
-  async function acceptBooking(body = {}) {
+  async function acceptBooking(body = {}, req = null) {
     requireDb();
     const bookingId = cleanId(body.bookingId);
     if (!bookingId) throw fail(400, 'BOOKING_ID_REQUIRED', '缺少預約編號');
 
     const result = await db.runTransaction(async tx => {
-      const actor = await verifyEmployee(tx, body.actor, ['boss', 'manager']);
+      const actor = await verifyEmployee(tx, body, ['boss', 'manager'], req);
       const ref = db.collection('bookings').doc(bookingId);
       const snap = await tx.get(ref);
       if (!snap.exists) throw fail(404, 'BOOKING_NOT_FOUND', '找不到這筆預約');
@@ -528,7 +567,7 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
     return result;
   }
 
-  async function editBooking(body = {}) {
+  async function editBooking(body = {}, req = null) {
     requireDb();
     const bookingId = cleanId(body.bookingId);
     const changes = body.changes && typeof body.changes === 'object' ? body.changes : body;
@@ -539,7 +578,7 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
     }
 
     const result = await db.runTransaction(async tx => {
-      const actor = await verifyEmployee(tx, body.actor, ['boss', 'manager']);
+      const actor = await verifyEmployee(tx, body, ['boss', 'manager'], req);
       const force = body.force === true && actor.role === 'boss';
       const ref = db.collection('bookings').doc(bookingId);
       const snap = await tx.get(ref);
@@ -608,7 +647,7 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
     return result;
   }
 
-  async function cancelOrDeclineBooking(body = {}, mode = 'cancel') {
+  async function cancelOrDeclineBooking(body = {}, mode = 'cancel', req = null) {
     requireDb();
     const bookingId = cleanId(body.bookingId);
     if (!bookingId) throw fail(400, 'BOOKING_ID_REQUIRED', '缺少預約編號');
@@ -619,8 +658,8 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
 
     const result = await db.runTransaction(async tx => {
       const actor = actorKind === 'customer'
-        ? await verifyCustomer(tx, body.actor)
-        : await verifyEmployee(tx, body.actor, mode === 'decline' ? ['boss', 'manager'] : ['boss', 'manager', 'staff']);
+        ? await verifyCustomer(tx, body, req)
+        : await verifyEmployee(tx, body, mode === 'decline' ? ['boss', 'manager'] : ['boss', 'manager', 'staff'], req);
 
       const ref = db.collection('bookings').doc(bookingId);
       const snap = await tx.get(ref);
@@ -704,13 +743,167 @@ function createBookingWriteService({ db, lineService = null, clock = Date.now })
     return result;
   }
 
+  async function startBooking(body = {}, req = null) {
+    requireDb();
+    const bookingId = cleanId(body.bookingId);
+    if (!bookingId) throw fail(400, 'BOOKING_ID_REQUIRED', '缺少預約編號');
+
+    return db.runTransaction(async tx => {
+      const actor = await verifyEmployee(tx, body, ['boss', 'manager', 'staff'], req);
+      const ref = db.collection('bookings').doc(bookingId);
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw fail(404, 'BOOKING_NOT_FOUND', '找不到這筆預約');
+      const current = { id: bookingId, ...snap.data() };
+      if (current.status !== 'accepted' || current.startTime) {
+        throw fail(409, 'BOOKING_STATE_CHANGED', '此預約已在其他裝置開始或狀態已變更');
+      }
+      const canManage = ['boss', 'manager'].includes(actor.role);
+      if (!canManage && current.acceptedBy !== actor.id) {
+        throw fail(403, 'NOT_OWNER', '只能開始自己承接的服務');
+      }
+      const nowMs = clock();
+      const nowIso = new Date(nowMs).toISOString();
+      const duration = C.bookingMinutes(current);
+      const next = {
+        ...current,
+        startTime: taipeiClockString(nowMs),
+        startTimestamp: nowMs,
+        startDateKey: taipeiDateKey(nowMs),
+        endTime: null,
+        endTimestamp: null,
+        durMins: duration,
+        durationMinutes: duration,
+        extraMins: Number(current.extraMins) || 0,
+        _updated: nowIso
+      };
+      const buffer = await readBedBuffer(tx);
+      const writeBeds = next.bed
+        ? await checkBedConflictAndPrepare(tx, { booking: next, previousBooking: current, force: true, buffer })
+        : () => {};
+      const writeStaff = await guardStaffInTx(tx, current, next);
+      tx.set(ref, next);
+      writeBeds();
+      writeStaff();
+      return { booking: next };
+    });
+  }
+
+  async function addTimeBooking(body = {}, req = null) {
+    requireDb();
+    const bookingId = cleanId(body.bookingId);
+    const mins = Number(body.mins);
+    if (!bookingId) throw fail(400, 'BOOKING_ID_REQUIRED', '缺少預約編號');
+    if (!Number.isInteger(mins) || mins <= 0 || mins > 720) {
+      throw fail(400, 'MINS_INVALID', '加時分鐘需為 1 至 720 分鐘');
+    }
+
+    return db.runTransaction(async tx => {
+      const actor = await verifyEmployee(tx, body, ['boss', 'manager', 'staff'], req);
+      const ref = db.collection('bookings').doc(bookingId);
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw fail(404, 'BOOKING_NOT_FOUND', '找不到這筆預約');
+      const current = { id: bookingId, ...snap.data() };
+      if (current.status !== 'accepted' || current.endTime) {
+        throw fail(409, 'BOOKING_STATE_CHANGED', '服務已完成或狀態已變更，無法加時');
+      }
+      const canManage = ['boss', 'manager'].includes(actor.role);
+      if (!canManage && current.acceptedBy !== actor.id) {
+        throw fail(403, 'NOT_OWNER', '只能替自己承接的服務加時');
+      }
+      const extra = (Number(current.extraMins) || 0) + mins;
+      if (extra > 1440) throw fail(409, 'TOO_MUCH_TIME', '累計加時不可超過 1440 分鐘');
+      const nowIso = new Date(clock()).toISOString();
+      const next = { ...current, extraMins: extra, _updated: nowIso };
+      const buffer = await readBedBuffer(tx);
+      const writeBeds = next.bed
+        ? await checkBedConflictAndPrepare(tx, { booking: next, previousBooking: current, force: true, buffer })
+        : () => {};
+      const writeStaff = await guardStaffInTx(tx, current, next);
+      tx.set(ref, next);
+      writeBeds();
+      writeStaff();
+      return { booking: next };
+    });
+  }
+
+  async function finishBooking(body = {}, req = null) {
+    requireDb();
+    const bookingId = cleanId(body.bookingId);
+    if (!bookingId) throw fail(400, 'BOOKING_ID_REQUIRED', '缺少預約編號');
+
+    return db.runTransaction(async tx => {
+      const actor = await verifyEmployee(tx, body, ['boss', 'manager', 'staff'], req);
+      const ref = db.collection('bookings').doc(bookingId);
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw fail(404, 'BOOKING_NOT_FOUND', '找不到這筆預約');
+      const current = { id: bookingId, ...snap.data() };
+      if (current.status !== 'accepted' || !current.startTime || current.endTime) {
+        throw fail(409, 'BOOKING_STATE_CHANGED', '此服務已在其他裝置結束或狀態已變更');
+      }
+      const canManage = ['boss', 'manager'].includes(actor.role);
+      if (!canManage && current.acceptedBy !== actor.id) {
+        throw fail(403, 'NOT_OWNER', '只能結束自己承接的服務');
+      }
+
+      const nowMs = clock();
+      const nowIso = new Date(nowMs).toISOString();
+      const startMs = Number(current.startTimestamp) || 0;
+      const basePrice = bookingPayablePrice(current);
+      const originalPrice = Number(current.subtotalPrice !== undefined ? current.subtotalPrice : current.price) || 0;
+      const bookedMins = C.bookingMinutes(current) + (Number(current.extraMins) || 0);
+      const actualElapsedMins = startMs > 0 ? Math.max(0, Math.round((nowMs - startMs) / 60000)) : bookedMins;
+      const next = {
+        ...current,
+        endTime: taipeiClockString(nowMs),
+        endTimestamp: nowMs,
+        status: 'done',
+        actualElapsedMins,
+        actualMins: bookedMins,
+        completedMins: bookedMins,
+        finalPrice: basePrice,
+        priceDiff: basePrice - originalPrice,
+        _updated: nowIso
+      };
+
+      let custRef = null;
+      let savedCustomer = null;
+      if (current.coupon && current.coupon.instanceId && current.custId && current.custId !== 'MANUAL') {
+        custRef = db.collection('customers').doc(current.custId);
+        const custSnap = await tx.get(custRef);
+        if (custSnap.exists) {
+          const custData = custSnap.data();
+          const wallet = Array.isArray(custData.coupons) ? custData.coupons.map(c => ({ ...c })) : [];
+          const idx = wallet.findIndex((item, i) => couponWalletKey(item, i) === current.coupon.instanceId);
+          if (idx >= 0 && wallet[idx].status === 'reserved' && wallet[idx].reservedBookingId === bookingId) {
+            wallet[idx] = { ...wallet[idx], status: 'used', used: true, usedAt: nowIso, usedBookingId: bookingId };
+            savedCustomer = { ...custData, coupons: wallet, couponUpdatedAt: nowIso };
+          }
+        }
+        next.coupon = { ...current.coupon, status: 'used' };
+        next.couponStatus = 'used';
+      }
+
+      const buffer = await readBedBuffer(tx);
+      const writeBeds = next.bed
+        ? await checkBedConflictAndPrepare(tx, { booking: next, previousBooking: current, force: true, buffer })
+        : () => {};
+      tx.set(ref, next);
+      if (custRef && savedCustomer) tx.set(custRef, savedCustomer);
+      writeBeds();
+      return { booking: next, customer: savedCustomer ? { id: current.custId, coupons: savedCustomer.coupons } : null };
+    });
+  }
+
   return {
     createCustomerBooking,
     createManualBooking,
     acceptBooking,
     editBooking,
-    declineBooking: body => cancelOrDeclineBooking(body, 'decline'),
-    cancelBooking: body => cancelOrDeclineBooking(body, 'cancel')
+    declineBooking: (body, req) => cancelOrDeclineBooking(body, 'decline', req),
+    cancelBooking: (body, req) => cancelOrDeclineBooking(body, 'cancel', req),
+    startBooking,
+    addTimeBooking,
+    finishBooking
   };
 }
 
@@ -718,7 +911,7 @@ function installBookingWriteRoutes({ app, service, customerLimiter, staffLimiter
   const wrap = fn => async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
-      const result = await fn(req.body || {});
+      const result = await fn(req.body || {}, req);
       return res.json({ ok: true, ...result });
     } catch (error) {
       const status = error && error.status ? error.status : 500;
@@ -735,6 +928,9 @@ function installBookingWriteRoutes({ app, service, customerLimiter, staffLimiter
   app.post('/api/bookings/edit', staffLimiter, wrap(service.editBooking));
   app.post('/api/bookings/decline', staffLimiter, wrap(service.declineBooking));
   app.post('/api/bookings/cancel', customerLimiter, wrap(service.cancelBooking));
+  app.post('/api/bookings/start', staffLimiter, wrap(service.startBooking));
+  app.post('/api/bookings/add-time', staffLimiter, wrap(service.addTimeBooking));
+  app.post('/api/bookings/finish', staffLimiter, wrap(service.finishBooking));
 }
 
 module.exports = { createBookingWriteService, installBookingWriteRoutes };

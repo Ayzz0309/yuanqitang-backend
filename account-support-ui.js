@@ -5,8 +5,12 @@ let accountSupportHistory = null;
 let accountSupportSaving = false;
 
 async function accountSupportRequest(path, payload) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (typeof cur !== 'undefined' && cur && cur.sessionToken) {
+    headers['Authorization'] = 'Bearer ' + cur.sessionToken;
+  }
   const response = await fetch(LINE_CONFIG.backendUrl + path, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    method: 'POST', headers, body: JSON.stringify(payload)
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -75,7 +79,7 @@ function openAccountPasswordReset(kind, id) {
   if (accountSupportSaving) return;
   if (!requireBoss('重設密碼')) return;
   const target = (kind === 'customer' ? customers : employees).find(row => row.id === id);
-  if (!target || !target.pw || (kind === 'employee' && target.role === 'boss')) { alert('請選擇已有登入帳號的客人或員工'); return; }
+  if (!target || !(target.hasLoginAccount || target.pw) || (kind === 'employee' && target.role === 'boss')) { alert('請選擇已有登入帳號的客人或員工'); return; }
   closeAccountSupport(); accountSupportTarget = { kind, id };
   const modal = accountSupportModal(), label = kind === 'customer' ? '客人' : '員工';
   document.getElementById('account-support-body').innerHTML = accountSupportTitle('重設' + label + '密碼')
@@ -106,10 +110,10 @@ async function submitAccountPasswordReset() {
   try {
     const result = await accountSupportRequest('/api/admin/reset-account-password', {
       kind: target.kind, targetId: target.id, password, passwordConfirm, recoveryCode,
-      actor: { id: cur.user.id, password: cur.user.pw }
+      actor: (typeof cur !== 'undefined' && cur && cur.sessionToken) ? { id: cur.user.id } : { id: cur.user.id, password: cur.user.pw }
     });
     const row = (target.kind === 'customer' ? customers : employees).find(item => item.id === target.id);
-    if (row) { row.pw = password; row.passwordRevision = result.passwordRevision; }
+    if (row) { row.hasLoginAccount = true; delete row.pw; row.passwordRevision = result.passwordRevision; }
     accountSupportSaving = false; closeAccountSupport();
     toast('已重設「' + result.name + '」的密碼，請通知本人使用新密碼登入', 'sys', '密碼重設完成');
     renderStaffContent();
@@ -135,12 +139,12 @@ async function openCustomerAccountHelp(key) {
   catch (error) { alert('會員名單讀取失敗，請確認網路後再試'); return; }
   closeAccountSupport();
   const phone = customerPhoneKey(original.phone);
-  const candidates = rows.filter(row => row.pw && (customerPhoneKey(row.phone) === phone || !/^09\d{8}$/.test(customerPhoneKey(row.phone))));
+  const candidates = rows.filter(row => (row.hasLoginAccount || row.pw) && (customerPhoneKey(row.phone) === phone || !/^09\d{8}$/.test(customerPhoneKey(row.phone))));
   accountSupportHistory = { bookingIds: original.books.map(row => row.id) };
   const modal = accountSupportModal();
   document.getElementById('account-support-body').innerHTML = accountSupportTitle('會員帳號與歷史紀錄')
     + '<div style="font-size:13px;line-height:1.9;margin-bottom:14px"><strong>' + esc(original.name) + '</strong> ・ ' + esc(original.phone || '未留手機') + '<br>'
-    + (original.account && original.account.pw ? '此客人已有登入帳號，可將尚未歸戶的紀錄連結到本人帳號。' : '這筆是現場或歷史資料，本身沒有登入密碼。請客人先使用本人手機完成註冊，再回到這裡連結歷史紀錄。')
+    + (original.account && (original.account.hasLoginAccount || original.account.pw) ? '此客人已有登入帳號，可將尚未歸戶的紀錄連結到本人帳號。' : '這筆是現場或歷史資料，本身沒有登入密碼。請客人先使用本人手機完成註冊，再回到這裡連結歷史紀錄。')
     + '<br>連結只調整紀錄所屬帳號，不會更改消費金額，也不會自動發放優惠券。</div>'
     + (candidates.length ? '<form onsubmit="event.preventDefault();submitCustomerHistoryLink()"><div class="fg"><label class="flbl" for="account-history-target">核對要連結的會員帳號</label><select id="account-history-target" class="finp"><option value="">請選擇並核對本人帳號</option>'
       + candidates.map(row => '<option value="' + esc(row.id) + '">' + esc(row.name) + ' ・ ' + esc(row.phone || '未留手機') + ' ・ ' + esc(row.id) + '</option>').join('') + '</select></div>'
@@ -163,7 +167,7 @@ async function submitCustomerHistoryLink() {
   accountSupportSaving = true; button.disabled = true; button.textContent = '連結中…'; error.textContent = '';
   try {
     await accountSupportRequest('/api/admin/link-customer-history', {
-      targetCustomerId, bookingIds, recoveryCode, actor: { id: cur.user.id, password: cur.user.pw }
+      targetCustomerId, bookingIds, recoveryCode, actor: (typeof cur !== 'undefined' && cur && cur.sessionToken) ? { id: cur.user.id } : { id: cur.user.id, password: cur.user.pw }
     });
     accountSupportSaving = false; closeAccountSupport();
     toast('歷史紀錄已連結到會員帳號', 'sys', '連結完成');

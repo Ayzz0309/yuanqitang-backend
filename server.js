@@ -6,7 +6,8 @@ const rateLimit = require('express-rate-limit');
 const { initializeApp, cert } = require('firebase-admin/app');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 const { createBookingCorrectionService, installBookingCorrectionRoutes } = require('./booking-correction-api');
-const { createAccountSupportService, installAccountSupportRoutes } = require('./account-support-api');
+const { createAuthSessionService } = require('./auth-session-service');
+const { createAccountSupportService, installAccountSupportRoutes, publicAccount } = require('./account-support-api');
 const { createLineNotificationService, installLineRoutes } = require('./line-notification-service');
 const { createBookingWriteService, installBookingWriteRoutes } = require('./booking-write-api');
 
@@ -35,7 +36,7 @@ app.use(cors({
     return callback(error);
   },
   methods: ['GET', 'POST'],
-  allowedHeaders: ['Content-Type', 'X-Line-Signature'],
+  allowedHeaders: ['Content-Type', 'X-Line-Signature', 'Authorization'],
   maxAge: 86400
 }));
 app.use(express.json({
@@ -112,16 +113,28 @@ const recoveryLimiter = rateLimit({
   message: { error: '密碼救援嘗試次數過多，請 15 分鐘後再試' }
 });
 
-const accountSupportService = createAccountSupportService({ db: firestore, managementCode: BOSS_RECOVERY_CODE });
+const authSessionService = createAuthSessionService({
+  db: firestore,
+  migrateOnLogin: process.env.AUTH_MIGRATE_ON_LOGIN !== 'false',
+  allowLegacyActorPassword: process.env.AUTH_ALLOW_LEGACY_ACTOR_PASSWORD !== 'false'
+});
+const accountSupportService = createAccountSupportService({
+  db: firestore,
+  managementCode: BOSS_RECOVERY_CODE,
+  authService: authSessionService,
+  migrateOnLogin: process.env.AUTH_MIGRATE_ON_LOGIN !== 'false'
+});
 const lineNotificationService = createLineNotificationService({
   db: firestore,
   channelAccessToken: LINE_TOKEN,
   channelSecret: LINE_SECRET,
-  staffGroupId: STAFF_GROUP_ID
+  staffGroupId: STAFF_GROUP_ID,
+  authService: authSessionService
 });
 const bookingWriteService = createBookingWriteService({
   db: firestore,
-  lineService: lineNotificationService
+  lineService: lineNotificationService,
+  authService: authSessionService
 });
 const webhookLimiter = rateLimit({
   windowMs: 1 * 60 * 1000,
@@ -306,21 +319,34 @@ function buildCouponInstance(campaign, source, issuedBy) {
   };
 }
 
-async function issueCouponToCustomer({ customerId, code, source, issuedBy, password, requireRecentMember = false, allowAutoIssue = false }) {
-  const safeCustomerId = cleanDocumentId(customerId);
+async function issueCouponToCustomer({ customerId, code, source, issuedBy, password, req = null, body = null, requireCustomerAuth = false, requireRecentMember = false, allowAutoIssue = false }) {
   const safeCode = cleanCouponCode(code);
-  if (!safeCustomerId || !safeCode) throw Object.assign(new Error('INVALID_COUPON_REQUEST'), { status: 400, publicMessage: '優惠券資料不完整' });
-  const customerRef = firestore.collection('customers').doc(safeCustomerId);
+  let safeCustomerId = cleanDocumentId(customerId);
+  if (!safeCode) throw Object.assign(new Error('INVALID_COUPON_REQUEST'), { status: 400, publicMessage: '優惠券資料不完整' });
   const campaignRef = firestore.collection('couponCampaigns').doc(safeCode);
   const result = await firestore.runTransaction(async transaction => {
-    const customerSnapshot = await transaction.get(customerRef);
-    const campaignSnapshot = await transaction.get(campaignRef);
-    if (!customerSnapshot.exists) throw Object.assign(new Error('CUSTOMER_NOT_FOUND'), { status: 404, publicMessage: '找不到此客人帳號' });
-    if (!campaignSnapshot.exists) throw Object.assign(new Error('COUPON_NOT_FOUND'), { status: 404, publicMessage: '優惠碼無效' });
-    const customer = customerSnapshot.data();
-    if (password !== undefined && (!customer.pw || !safeCodeEqual(password, customer.pw))) {
-      throw Object.assign(new Error('CUSTOMER_AUTH_FAILED'), { status: 403, publicMessage: '客人帳號驗證失敗，請重新登入' });
+    let customerRef;
+    let customer;
+    if (requireCustomerAuth) {
+      const verified = await authSessionService.authenticateInTx(transaction, {
+        req,
+        body: body || { customerId: safeCustomerId, password },
+        expectedKind: 'customer',
+        legacyId: safeCustomerId,
+        legacyPassword: password
+      });
+      safeCustomerId = verified.id;
+      customerRef = verified.ref;
+      customer = verified.data;
+    } else {
+      if (!safeCustomerId) throw Object.assign(new Error('INVALID_COUPON_REQUEST'), { status: 400, publicMessage: '優惠券資料不完整' });
+      customerRef = firestore.collection('customers').doc(safeCustomerId);
+      const customerSnapshot = await transaction.get(customerRef);
+      if (!customerSnapshot.exists) throw Object.assign(new Error('CUSTOMER_NOT_FOUND'), { status: 404, publicMessage: '找不到此客人帳號' });
+      customer = customerSnapshot.data();
     }
+    const campaignSnapshot = await transaction.get(campaignRef);
+    if (!campaignSnapshot.exists) throw Object.assign(new Error('COUPON_NOT_FOUND'), { status: 404, publicMessage: '優惠碼無效' });
     const phone = normalizePhone(customer.phone);
     if (!/^09\d{8}$/.test(phone)) {
       throw Object.assign(new Error('CUSTOMER_PHONE_INVALID'), { status: 409, publicMessage: '此帳號沒有正確手機號碼，請聯絡店家更正後再領取' });
@@ -460,7 +486,7 @@ async function sendLineMsg(to, text) {
 }
 
 // ── 健康檢查 ──
-app.get('/', (req, res) => res.json({ status: 'ok', service: '元氣堂預約系統後端', version: '2.2.0' }));
+app.get('/', (req, res) => res.json({ status: 'ok', service: '元氣堂預約系統後端', version: '2.2.1' }));
 
 // ── 員工註冊（註冊碼只存在 Render 環境變數）──
 app.post('/api/register/employee', registrationLimiter, async (req, res) => {
@@ -512,25 +538,39 @@ app.post('/api/register/employee', registrationLimiter, async (req, res) => {
         error.code = 'therapist-taken';
         throw error;
       }
+      const nowIso = new Date().toISOString();
       transaction.create(ref, {
         id,
         name,
         therapistId,
-        pw: password,
         role: 'staff',
+        hasLoginAccount: true,
+        passwordRevision: 0,
         lineId,
         cases: [],
         clockIn: null,
         clockOut: null,
         clockLog: [],
         createdAt: FieldValue.serverTimestamp(),
+        authMigratedAt: nowIso,
         createdVia: 'registration-code'
+      });
+      authSessionService.writeAccountCredential(transaction, {
+        kind: 'employee',
+        accountId: id,
+        password,
+        passwordRevision: 0,
+        nowIso
       });
     });
 
+    const session = await authSessionService.issueSession({ kind: 'employee', accountId: id, role: 'staff', passwordRevision: 0 });
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(201).json({
       ok: true,
-      employee: { id, name, therapistId, role: 'staff', lineId, cases: [], clockIn: null, clockOut: null, clockLog: [] }
+      employee: { id, name, therapistId, role: 'staff', hasLoginAccount: true, passwordRevision: 0, lineId, cases: [], clockIn: null, clockOut: null, clockLog: [] },
+      sessionToken: session.sessionToken,
+      sessionExpiresAt: session.sessionExpiresAt
     });
   } catch (error) {
     if (error.code === 'employee-exists') {
@@ -541,6 +581,112 @@ app.post('/api/register/employee', registrationLimiter, async (req, res) => {
     }
     console.error('員工註冊失敗:', error.message);
     return res.status(500).json({ error: '員工帳號建立失敗，請稍後再試' });
+  }
+});
+
+
+// 客人註冊（密碼雜湊存於私有集合 accountCredentials，並核發伺服器驗證 Session）
+app.post('/api/register/customer', registrationLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!firestore) return res.status(503).json({ error: '會員註冊服務暫時無法使用' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const name = cleanString(body.name, 80);
+  const phone = normalizePhone(body.phone);
+  const lineId = cleanString(body.lineId || '', 80);
+  const password = String(body.password || '');
+  if (!name || !/^09\d{8}$/.test(phone)) {
+    return res.status(400).json({ error: '請填寫姓名與正確的 09 開頭 10 碼手機號碼' });
+  }
+  if (password.length < 6 || password.length > 128) {
+    return res.status(400).json({ error: '密碼長度需為 6 至 128 位' });
+  }
+  try {
+    const bindingRef = firestore.collection('phoneBindings').doc(phoneBindingDocumentId(phone));
+    const result = await firestore.runTransaction(async transaction => {
+      const allCustomers = await transaction.get(firestore.collection('customers'));
+      const bindingSnap = await transaction.get(bindingRef);
+      const matched = allCustomers.docs.filter(doc => normalizePhone(doc.data() && doc.data().phone) === phone);
+      if (matched.length > 1) {
+        throw Object.assign(new Error('PHONE_DUPLICATED'), { status: 409, publicMessage: '此手機號碼存在多筆紀錄，請聯絡店家協助確認' });
+      }
+      const existingSnap = matched[0] || null;
+      if (existingSnap) {
+        const hasCred = await authSessionService.hasStoredLoginCredential(transaction, 'customer', existingSnap.id, existingSnap.data());
+        if (hasCred) {
+          throw Object.assign(new Error('PHONE_ALREADY_REGISTERED'), { status: 409, publicMessage: '此手機號碼已註冊' });
+        }
+      }
+      if (bindingSnap.exists) {
+        const boundId = cleanDocumentId(bindingSnap.data().customerId);
+        if (boundId && (!existingSnap || boundId !== existingSnap.id)) {
+          const ownerStillExists = allCustomers.docs.some(d => d.id === boundId);
+          if (ownerStillExists) {
+            throw Object.assign(new Error('PHONE_ALREADY_BOUND'), { status: 409, publicMessage: '此手機號碼已綁定其他會員' });
+          }
+        }
+      }
+
+      const existing = existingSnap ? existingSnap.data() : null;
+      const isNewMembership = !(existing && existing.isMember === true);
+      const id = existingSnap ? existingSnap.id : `C${Date.now().toString(36).toUpperCase()}`;
+      const nowIso = new Date().toISOString();
+      const revision = (Number(existing && existing.passwordRevision) || 0);
+      const customerDoc = {
+        ...(existing || {}),
+        id,
+        name,
+        phone,
+        lineId: lineId || ((existing && existing.lineId) || ''),
+        coupons: Array.isArray(existing && existing.coupons) ? existing.coupons : [],
+        createdAt: (existing && existing.createdAt) || nowIso,
+        registeredAt: nowIso,
+        accountType: 'registered',
+        hasLoginAccount: true,
+        passwordRevision: revision,
+        authMigratedAt: nowIso,
+        isMember: true,
+        memberSince: (existing && existing.isMember && existing.memberSince) || nowIso,
+        phoneVerified: !!(existing && existing.phoneVerified),
+        _updated: nowIso
+      };
+      delete customerDoc.pw;
+
+      const customerRef = firestore.collection('customers').doc(id);
+      transaction.set(customerRef, customerDoc);
+      authSessionService.writeAccountCredential(transaction, {
+        kind: 'customer',
+        accountId: id,
+        password,
+        passwordRevision: revision,
+        nowIso
+      });
+      transaction.set(bindingRef, {
+        customerId: id,
+        phoneHash: bindingRef.id,
+        boundAt: FieldValue.serverTimestamp(),
+        source: 'customer_registration'
+      }, { merge: true });
+
+      return { account: publicAccount({ id, data: () => customerDoc }), isNewMembership, passwordRevision: revision };
+    });
+
+    const session = await authSessionService.issueSession({
+      kind: 'customer',
+      accountId: result.account.id,
+      role: 'customer',
+      passwordRevision: result.passwordRevision
+    });
+    return res.status(201).json({
+      ok: true,
+      account: result.account,
+      isNewMembership: result.isNewMembership,
+      sessionToken: session.sessionToken,
+      sessionExpiresAt: session.sessionExpiresAt
+    });
+  } catch (error) {
+    if (error && error.status) return res.status(error.status).json({ error: error.publicMessage || '註冊失敗', code: error.message });
+    console.error('客人註冊失敗:', error && error.message ? error.message : error);
+    return res.status(500).json({ error: '帳號建立失敗，請稍後再試' });
   }
 });
 
@@ -567,6 +713,8 @@ app.post('/api/admin/delete-employee', registrationLimiter, async (req, res) => 
       return res.status(403).json({ error: '店長帳號受保護，不可刪除' });
     }
     await ref.delete();
+    await firestore.collection('accountCredentials').doc(authSessionService.credentialDocId('employee', employeeId)).delete().catch(() => {});
+    await authSessionService.revokeAccountSessions('employee', employeeId).catch(() => {});
     return res.json({ ok: true, employeeId, employeeName: cleanString(employee.name, 80) });
   } catch (error) {
     console.error('刪除指定員工失敗:', error.message);
@@ -642,6 +790,8 @@ app.post('/api/admin/delete-customer', adminLimiter, async (req, res) => {
     }
     batch.delete(ref);
     await batch.commit();
+    await firestore.collection('accountCredentials').doc(authSessionService.credentialDocId('customer', customerId)).delete().catch(() => {});
+    await authSessionService.revokeAccountSessions('customer', customerId).catch(() => {});
     await lineNotificationService.cleanupDeletedCustomer(customerId).catch(err => {
       console.warn('刪除客人時清理 LINE 綁定失敗:', err && err.message ? err.message : err);
     });
@@ -678,7 +828,7 @@ app.post('/api/admin/link-customer-history', adminLimiter, async (req, res) => {
 
   try {
     const result = await firestore.runTransaction(async transaction => {
-      await accountSupportService.authorizeBoss(transaction, body);
+      await accountSupportService.authorizeBoss(transaction, body, req);
       // 在同一交易內重新讀取全部會員，避免用舊畫面資料連結到重複手機。
       const customerList = await transaction.get(firestore.collection('customers'));
       const targetSnapshot = customerList.docs.find(snapshot => snapshot.id === targetCustomerId);
@@ -686,7 +836,8 @@ app.post('/api/admin/link-customer-history', adminLimiter, async (req, res) => {
         throw Object.assign(new Error('TARGET_CUSTOMER_NOT_FOUND'), { status: 404, publicMessage: '找不到選擇的會員帳號，可能已被刪除' });
       }
       const target = targetSnapshot.data();
-      if (!target.pw) {
+      const targetHasCred = await authSessionService.hasStoredLoginCredential(transaction, 'customer', targetCustomerId, target);
+      if (!targetHasCred) {
         throw Object.assign(new Error('TARGET_NOT_LOGIN_ACCOUNT'), { status: 409, publicMessage: '只能連結到已有密碼、可登入的會員帳號' });
       }
 
@@ -950,17 +1101,22 @@ app.post('/api/admin/issue-coupon-bulk', couponLimiter, async (req, res) => {
 
 // ── 客人以活動碼領取優惠券：後端驗證帳號與每人限領一張──
 app.post('/api/coupons/claim', couponLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   if (!firestore) return res.status(503).json({ error: '優惠券服務暫時無法使用' });
   const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const password = String(body.password || '');
-  if (!password) return res.status(400).json({ error: '請重新登入後再領取優惠券' });
+  const password = typeof body.password === 'string' ? body.password : '';
+  const hasBearer = !!authSessionService.extractBearerToken(req, body);
+  if (!hasBearer && !password) return res.status(401).json({ error: '請重新登入後再領取優惠券' });
   try {
     const coupon = await issueCouponToCustomer({
       customerId: body.customerId,
       code: body.code,
       source: 'promo_code',
       issuedBy: 'customer',
-      password
+      password,
+      req,
+      body,
+      requireCustomerAuth: true
     });
     return res.json({ ok: true, coupon });
   } catch (error) {
@@ -972,37 +1128,40 @@ app.post('/api/coupons/claim', couponLimiter, async (req, res) => {
 
 // ── 舊會員登入後補登手機：雙重確認、唯一綁定並發送一次性體驗券──
 app.post('/api/customers/complete-phone', couponLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   if (!firestore) return res.status(503).json({ error: '會員資料服務暫時無法使用' });
   const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const customerId = cleanDocumentId(body.customerId);
-  const password = String(body.password || '');
+  const password = typeof body.password === 'string' ? body.password : '';
+  const hasBearer = !!authSessionService.extractBearerToken(req, body);
+  const requestedCustomerId = cleanDocumentId(body.customerId);
   const phone = normalizePhone(body.phone);
   const phoneConfirm = normalizePhone(body.phoneConfirm);
-  if (!customerId || !password || password.length > 128) return res.status(400).json({ error: '會員登入資料不完整，請重新登入' });
+  if (!hasBearer && (!requestedCustomerId || !password || password.length > 128)) return res.status(401).json({ error: '會員登入資料不完整，請重新登入' });
   if (!/^09\d{8}$/.test(phone)) return res.status(400).json({ error: '請輸入正確的 09 開頭 10 碼手機號碼' });
   if (phone !== phoneConfirm) return res.status(400).json({ error: '兩次輸入的手機號碼不一致' });
   try {
     await ensureDefaultCouponCampaigns();
 
-    // 先檢查既有資料（包含舊版可能含空格或連字號的電話），再由 phoneBindings 防止同時重複綁定。
-    const customerList = await firestore.collection('customers').get();
-    const conflict = customerList.docs.find(snapshot => snapshot.id !== customerId && normalizePhone(snapshot.data().phone) === phone);
-    if (conflict) return res.status(409).json({ error: '此手機號碼已綁定其他會員，請聯絡店家協助確認' });
-
-    const customerRef = firestore.collection('customers').doc(customerId);
     const bindingRef = firestore.collection('phoneBindings').doc(phoneBindingDocumentId(phone));
     const campaignRef = firestore.collection('couponCampaigns').doc('NEW_MEMBER_BOWL90');
     const claimRef = firestore.collection('couponClaims').doc(couponClaimDocumentId('NEW_MEMBER_BOWL90', phone));
     const result = await firestore.runTransaction(async transaction => {
-      const customerSnapshot = await transaction.get(customerRef);
+      const verified = await authSessionService.authenticateInTx(transaction, {
+        req,
+        body,
+        expectedKind: 'customer',
+        legacyId: requestedCustomerId,
+        legacyPassword: password
+      });
+      const customerId = verified.id;
+      const customerRef = verified.ref;
+      const customer = verified.data;
+      const customerList = await transaction.get(firestore.collection('customers'));
       const bindingSnapshot = await transaction.get(bindingRef);
       const campaignSnapshot = await transaction.get(campaignRef);
       const claimSnapshot = await transaction.get(claimRef);
-      if (!customerSnapshot.exists) throw Object.assign(new Error('CUSTOMER_NOT_FOUND'), { status: 404, publicMessage: '找不到此會員帳號' });
-      const customer = customerSnapshot.data();
-      if (!customer.pw || !safeCodeEqual(password, customer.pw)) {
-        throw Object.assign(new Error('CUSTOMER_AUTH_FAILED'), { status: 403, publicMessage: '登入狀態已失效，請重新登入' });
-      }
+      const conflict = customerList.docs.find(snapshot => snapshot.id !== customerId && normalizePhone(snapshot.data().phone) === phone);
+      if (conflict) throw Object.assign(new Error('PHONE_ALREADY_BOUND'), { status: 409, publicMessage: '此手機號碼已綁定其他會員，請聯絡店家協助確認' });
       const currentPhone = normalizePhone(customer.phone);
       const isRetry = /^09\d{8}$/.test(currentPhone) && currentPhone === phone && !!customer.legacyPhoneCompletedAt;
       if (/^09\d{8}$/.test(currentPhone) && !isRetry) {
@@ -1134,6 +1293,7 @@ app.get('/api/check-groups', async (req, res) => {
     tokenSet: !!LINE_TOKEN,
     secretSet: !!LINE_SECRET,
     deliveryMode: settings.deliveryMode,
+    effectiveDeliveryMode: lineNotificationService.effectiveDeliveryModeFor(settings.deliveryMode),
     notificationsEnabled: settings.enabled !== false
   });
 });
@@ -1148,7 +1308,8 @@ installBookingCorrectionRoutes({
   service: createBookingCorrectionService({
     db: firestore,
     managementCode: BOSS_RECOVERY_CODE,
-    lineService: lineNotificationService
+    lineService: lineNotificationService,
+    authService: authSessionService
   }),
   limiter: adminLimiter
 });

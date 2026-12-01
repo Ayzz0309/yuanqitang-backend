@@ -336,9 +336,9 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
   <script src="service-catalog.js?v=2.1.10"></script>
 <script src="booking-correction.js?v=2.1.10"></script>
 <script src="therapist-schedule.js?v=20261128-START"></script>
-<script defer src="booking-correction-ui.js?v=2.1.10"></script>
-<script defer src="account-support-ui.js?v=2.1.10"></script>
-<script defer src="line-ui.js?v=2.2.0"></script>
+<script defer src="booking-correction-ui.js?v=2.2.1"></script>
+<script defer src="account-support-ui.js?v=2.2.1"></script>
+<script defer src="line-ui.js?v=2.2.1"></script>
 <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-app.js";
     import { getFirestore, doc, setDoc, getDoc, collection, getDocs, getDocsFromServer, query, where, onSnapshot, deleteDoc, updateDoc, serverTimestamp, runTransaction } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
@@ -1116,12 +1116,19 @@ async function loadAllData(){
     const bks = await fbGetAll('bookings');
     bookings = bks.map(migrateBookingInMemory).sort((a,b)=>b.id.localeCompare(a.id));
     console.log('載入預約:', bks.length, '筆');
-    // 員工
-    const emps = await fbGetAll('employees');
-    employees = emps.map(e=>({clockIn:null,clockOut:null,clockLog:[],cases:[],...e}));
-    console.log('載入員工:', emps.length, '筆');
-    // 客人與優惠券活動
-    const custs=await fbGetAll('customers'); customers=custs; console.log('載入客人:',custs.length,'筆');
+    // 員工與客人：有伺服器驗證 Session 時改走 /api/auth/directory，避免前端直接讀取帳密集合
+    if(typeof cur!=='undefined'&&cur&&cur.sessionToken&&typeof fetchSessionDirectory==='function'){
+      const dir=await fetchSessionDirectory();
+      employees=(dir&&Array.isArray(dir.employees)?dir.employees:[]).map(e=>({clockIn:null,clockOut:null,clockLog:[],cases:[],...e}));
+      customers=dir&&Array.isArray(dir.customers)?dir.customers:[];
+      if(dir&&dir.self&&cur.user&&cur.user.id===dir.self.id)cur.user={...cur.user,...dir.self};
+      console.log('透過後端驗證載入員工:', employees.length, '筆；客人:', customers.length, '筆');
+    }else{
+      const emps = await fbGetAll('employees');
+      employees = emps.map(e=>({clockIn:null,clockOut:null,clockLog:[],cases:[],...e}));
+      console.log('載入員工:', emps.length, '筆');
+      const custs=await fbGetAll('customers'); customers=custs; console.log('載入客人:',custs.length,'筆');
+    }
     try{
       const campaigns=await fbGetAll('couponCampaigns');
       couponCampaigns=campaigns.sort((a,b)=>String(a.code||a.id).localeCompare(String(b.code||b.id)));
@@ -1186,30 +1193,41 @@ function startRealtimeSync(){
       if(String(bookState.step)==='2b')renderTherapists();
     }
   });
-  fbListen('employees', function(docs){
-    employees=docs.map(e=>({cases:[],...e}));
-    if(cur.type==='emp'&&cur.user){
-      const latest=employees.find(e=>e.id===cur.user.id);
-      if(!latest||latest.pw!==cur.user.pw||Number(latest.passwordRevision||0)!==Number(cur.user.passwordRevision||0)){
-        alert('此員工帳號已停用或密碼已變更，請重新登入。');logout();return;
+  if(!(cur&&cur.sessionToken&&cur.type==='cust')){
+    fbListen('employees', function(docs){
+      employees=docs.map(e=>({cases:[],...e}));
+      if(cur.type==='emp'&&cur.user){
+        const latest=employees.find(e=>e.id===cur.user.id);
+        const pwMismatch=!cur.sessionToken&&latest&&latest.pw!==cur.user.pw;
+        if(!latest||pwMismatch||Number(latest.passwordRevision||0)!==Number(cur.user.passwordRevision||0)){
+          alert('此員工帳號已停用或密碼已變更，請重新登入。');logout();return;
+        }
+        const safeLatest={...latest};if(cur.sessionToken)delete safeLatest.pw;
+        cur.user={...cur.user,...safeLatest};
+        renderStaffNav();if(staffTab==='employees')renderStaffContent();
       }
-      cur.user={...cur.user,...latest};
-      renderStaffNav();if(staffTab==='employees')renderStaffContent();
-    }
-  });
+    });
+  }
   fbListen('clocks', function(docs){
     docs.forEach(c=>{ therapistClock[c.id]={clockIn:c.clockIn||null,clockOut:c.clockOut||null,clockDateKey:c.clockDateKey||null,clockInTimestamp:Number(c.clockInTimestamp)||null,clockOutTimestamp:Number(c.clockOutTimestamp)||null,clockLog:Array.isArray(c.clockLog)?c.clockLog:[]}; });
     if(cur.type==='emp'&&['pending','employees','liveboard'].includes(staffTab)) renderStaffContent();
   });
   fbListen('customers', function(docs){
-    customers=docs;
+    if(cur&&cur.sessionToken&&cur.type==='cust'){
+      const mine=docs.find(c=>c.id===cur.user.id);
+      customers=mine?[mine]:[];
+    }else{
+      customers=docs;
+    }
     if(cur.type==='cust'&&cur.user){
       const latest=customers.find(c=>c.id===cur.user.id);
       if(latest){
-        if(latest.pw!==cur.user.pw||Number(latest.passwordRevision||0)!==Number(cur.user.passwordRevision||0)){
+        const pwMismatch=!cur.sessionToken&&latest.pw!==cur.user.pw;
+        if(pwMismatch||Number(latest.passwordRevision||0)!==Number(cur.user.passwordRevision||0)){
           alert('密碼已變更，請使用新密碼重新登入。');logout();return;
         }
-        cur.user=latest;
+        const safeLatest={...latest};if(cur.sessionToken)delete safeLatest.pw;
+        cur.user=cur.sessionToken?{...cur.user,...safeLatest}:latest;
       }
       else{
         alert('此客人帳號已被店家刪除，系統將自動登出。');logout();return;
@@ -1312,7 +1330,8 @@ async function loginCust(){
   if(btn){btn.disabled=true;btn.textContent='登入中…';}
   try{
     const result=await accountSupportRequest('/api/auth/login',{kind:'customer',account,password:pw});
-    cur={type:'cust',user:{...result.account,pw}};document.getElementById('lc-pw').value='';enterApp();
+    const sessionToken=result.sessionToken||'';
+    cur={type:'cust',sessionToken,user:sessionToken?{...result.account}:{...result.account,pw}};document.getElementById('lc-pw').value='';enterApp();
   }catch(e){showErr('lc-err',e.message||'登入連線失敗，請確認網路後再試');}
   finally{endAction('login_customer');if(btn){btn.disabled=false;btn.textContent='客人登入';}}
 }
@@ -1325,7 +1344,8 @@ async function loginEmp(){
   if(btn){btn.disabled=true;btn.textContent='登入中…';}
   try{
     const result=await accountSupportRequest('/api/auth/login',{kind:'employee',account:id,password:pw});
-    cur={type:'emp',user:{cases:[],...result.account,pw}};document.getElementById('le-pw').value='';enterApp();
+    const sessionToken=result.sessionToken||'';
+    cur={type:'emp',sessionToken,user:sessionToken?{cases:[],...result.account}:{cases:[],...result.account,pw}};document.getElementById('le-pw').value='';enterApp();
   }catch(e){showErr('le-err',e.message||'登入連線失敗，請確認網路後再試');}
   finally{endAction('login_employee');if(btn){btn.disabled=false;btn.textContent='員工登入';}}
 }
@@ -1338,15 +1358,26 @@ async function regCust(){
   if(!name||!phone||!pw){showErr('rc-err','請填寫所有必填欄位');return;}
   if(!/^09\d{8}$/.test(customerPhoneKey(phone))){showErr('rc-err','請輸入正確的 10 碼手機號碼');return;}
   if(pw.length<6){showErr('rc-err','密碼至少6位');return;}
-  const existing=customers.find(c=>customerPhoneKey(c.phone)===customerPhoneKey(phone));
-  if(existing&&existing.pw){showErr('rc-err','此手機號碼已註冊');return;}
-  const existingBefore=existing?{...existing}:null;
-  const isNewMembership=!(existingBefore&&existingBefore.isMember===true);
-  const id=existing?existing.id:'C'+Date.now().toString(36).toUpperCase();
-  const registeredAt=new Date().toISOString();
-  const u={...(existing||{}),id,name,phone:customerPhoneKey(phone),pw,lineId:line||((existing&&existing.lineId)||''),coupons:Array.isArray(existing&&existing.coupons)?existing.coupons:[],createdAt:(existing&&existing.createdAt)||registeredAt,registeredAt,accountType:'registered',isMember:true,memberSince:(existingBefore&&existingBefore.isMember&&existingBefore.memberSince)||registeredAt,phoneVerified:!!(existing&&existing.phoneVerified)};
-  if(existing)Object.assign(existing,u);else customers.push(u);
-  try{ await saveCustomer(u); }catch(e){ if(existing&&existingBefore){Object.keys(existing).forEach(key=>delete existing[key]);Object.assign(existing,existingBefore);}else customers.pop();showErr('rc-err','帳號儲存失敗，請確認網路後再試'); return; }
+  const regBtn=document.querySelector('#form-reg-cust .auth-submit');
+  if(regBtn){regBtn.disabled=true;regBtn.textContent='建立帳號中…';}
+  let u,sessionToken='',isNewMembership=true;
+  try{
+    const regResp=await fetch(LINE_CONFIG.backendUrl+'/api/register/customer',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name,phone:customerPhoneKey(phone),lineId:line,password:pw})
+    });
+    const regResult=await regResp.json().catch(()=>({}));
+    if(!regResp.ok)throw new Error(regResult.error||'帳號建立失敗');
+    u=regResult.account;sessionToken=regResult.sessionToken||'';isNewMembership=regResult.isNewMembership!==false;
+    document.getElementById('rc-pw').value='';
+  }catch(e){
+    showErr('rc-err',e.message||'帳號建立失敗，請確認網路後再試');
+    if(regBtn){regBtn.disabled=false;regBtn.textContent='建立客人帳號';}
+    return;
+  }finally{
+    if(regBtn){regBtn.disabled=false;regBtn.textContent='建立客人帳號';}
+  }
+  cur={type:'cust',sessionToken,user:sessionToken?u:{...u,pw}};
   let promoMsg='',promoError='',welcomeError='';
   if(isNewMembership){
     try{
@@ -1362,7 +1393,6 @@ async function regCust(){
       promoMsg='，優惠券「'+(coupon.name||coupon.desc||coupon.code)+'」已領取';
     }catch(e){promoError=e.message||'優惠碼無效';}
   }
-  cur={type:'cust',user:u};
   toast(`歡迎加入元氣堂！${name}，帳號建立成功 🎉${promoMsg}`,'sys');
   enterApp();
   if(welcomeError||promoError)setTimeout(()=>alert('帳號已建立，但'+[welcomeError,promoError].filter(Boolean).join('；')+'。\n請聯絡店家協助確認優惠券。'),300);
@@ -1388,16 +1418,18 @@ async function regEmp(){
     });
     const result=await response.json().catch(()=>({}));
     if(!response.ok) throw new Error(result.error||'員工帳號建立失敗');
-    u={...result.employee,pw};
+    const empSessionToken=result.sessionToken||'';
+    u=empSessionToken?{...result.employee}:{...result.employee,pw};
     employees.push(u);
     document.getElementById('re-code').value='';
+    document.getElementById('re-pw').value='';
+    cur={type:'emp',sessionToken:empSessionToken,user:u};
   }catch(e){
     showErr('re-err',e.message||'帳號建立失敗，請稍後再試');
     return;
   }finally{
     if(btn){btn.disabled=false;btn.textContent='建立員工帳號';}
   }
-  cur={type:'emp',user:u};
   toast(name+' 員工帳號建立成功！','sys');
   enterApp();
 }
@@ -1440,7 +1472,7 @@ async function forgotReset(){
 }
 
 function customerNeedsPhoneCompletion(customer){
-  return !!(customer&&customer.pw&&!/^09\d{8}$/.test(customerPhoneKey(customer.phone)));
+  return !!(customer&&(customer.hasLoginAccount||customer.pw)&&!/^09\d{8}$/.test(customerPhoneKey(customer.phone)));
 }
 function showPhoneCompletionIfNeeded(){
   const modal=document.getElementById('phone-completion-modal');if(!modal)return;
@@ -1463,7 +1495,8 @@ async function completeLegacyPhone(){
   if(!beginAction('complete_legacy_phone'))return;
   const btn=document.getElementById('pc-submit');if(btn){btn.disabled=true;btn.textContent='確認並儲存中…';}
   try{
-    const response=await fetch(LINE_CONFIG.backendUrl+'/api/customers/complete-phone',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({customerId:cur.user.id,password:cur.user.pw,phone,phoneConfirm})});
+    const pcHeaders={'Content-Type':'application/json'};if(cur&&cur.sessionToken)pcHeaders['Authorization']='Bearer '+cur.sessionToken;
+    const response=await fetch(LINE_CONFIG.backendUrl+'/api/customers/complete-phone',{method:'POST',headers:pcHeaders,body:JSON.stringify(cur&&cur.sessionToken?{customerId:cur.user.id,phone,phoneConfirm}:{customerId:cur.user.id,password:cur.user.pw,phone,phoneConfirm})});
     const result=await response.json().catch(()=>({}));if(!response.ok)throw new Error(result.error||'手機補登失敗');
     Object.assign(cur.user,{phone:result.phone,isMember:true,memberSince:result.memberSince||cur.user.memberSince,legacyPhoneCompletedAt:result.legacyPhoneCompletedAt||new Date().toISOString(),phoneConfirmedByDoubleEntry:true,phoneVerified:false,coupons:Array.isArray(result.coupons)?result.coupons:(cur.user.coupons||[])});
     const local=customers.find(c=>c.id===cur.user.id);if(local)Object.assign(local,cur.user);
@@ -1539,7 +1572,8 @@ function logout(){
   if(timerLoopId){ clearInterval(timerLoopId); timerLoopId=null; }
   if(timelineRefreshId){ clearInterval(timelineRefreshId); timelineRefreshId=null; }
   timerAlertsShown.clear();
-  cur={type:null,user:null};
+  if(typeof revokeServerSessionOnLogout==='function')revokeServerSessionOnLogout();
+  cur={type:null,user:null,sessionToken:''};
   document.getElementById('auth-screen').classList.remove('hidden');
   document.getElementById('app-header').classList.add('hidden');
   document.getElementById('cust-app').classList.add('hidden');
@@ -2106,7 +2140,7 @@ async function submitBook(){
     const conflicts=findBedConflicts({dateKey,time:bookState.time,durationMinutes,bed:bookState.bed});
     if(conflicts.length){ alert('這個床位與其他預約時段重疊，請重新選擇床位或時間'); renderBeds(); return; }
     b={id:bId,custId:cur.user.id,name:cleanText(cur.user.name,80),phone:cleanText(cur.user.phone,30),svc:cleanText(svcName,500),items:svcs.map(sv=>({id:sv.id,name:cleanText(sv.name,100),durationLabel:cleanText(sv.selectedPrice.l,30),durationMinutes:selectedSvcDurationMinutes(sv),price:Number(sv.selectedPrice.p)||0})),dur:svcDur,durationMinutes,price:svcPrice,subtotalPrice:svcPrice,couponId:bookState.couponId||null,date:dateDisplay,dateKey,year:bookState.calY,time:bookState.time,status:'new',lineId:cleanText(cur.user.lineId||'',80),note:cleanText(document.getElementById('cs3-note').value,500),bed:bookState.bed,startTime:null,endTime:null,extraMins:0,therapistId:bookState.therapist==='none'?null:bookState.therapist,therapistName:bookState.therapist==='none'?null:(THERAPISTS.find(t=>t.id===bookState.therapist)?.name||null),acceptedBy:null,acceptedAt:null};
-    const created=await lineApiRequest('/api/bookings/create',{actor:{id:cur.user.id,password:cur.user.pw},booking:b});
+    const created=await lineApiRequest('/api/bookings/create',{actor:lineCurrentActor(),booking:b});
     b=created.booking;
     if(created.customer){cur.user={...cur.user,coupons:created.customer.coupons};const local=customers.find(c=>c.id===cur.user.id);if(local)local.coupons=created.customer.coupons;}
     bookings.unshift(b);
@@ -2462,7 +2496,7 @@ async function acceptBook(id){
   try{
     if(b.status!=='new') throw Object.assign(new Error('BOOKING_ALREADY_ACCEPTED'),{code:'booking-taken'});
     const assignmentEl=document.getElementById('assign-'+id),therapistId=assignmentEl?assignmentEl.value:(b.therapistId||'none');
-    const res=await lineApiRequest('/api/bookings/accept',{actor:{id:emp.id,password:emp.pw},bookingId:id,therapistId});
+    const res=await lineApiRequest('/api/bookings/accept',{actor:lineCurrentActor(),bookingId:id,therapistId});
     const accepted=res.booking;
     const current=bookings.find(x=>x.id===id); if(current)Object.assign(current,accepted);
     toast('已接受預約（確認通知與到店提醒由後端自動排程）','sys','接案完成');
@@ -2478,7 +2512,7 @@ async function declineBook(id){
   if(!requireBookingManager('婉拒預約'))return;
   if(!beginAction('decline_'+id)) return; const b=bookings.find(x=>x.id===id); if(!b){endAction('decline_'+id);return;}
   try{
-    const result=await lineApiRequest('/api/bookings/decline',{actorKind:'employee',actor:{id:cur.user.id,password:cur.user.pw},bookingId:id});
+    const result=await lineApiRequest('/api/bookings/decline',{actorKind:'employee',actor:lineCurrentActor(),bookingId:id});
     Object.assign(b,result.booking);toast('已婉拒預約並釋出時段與優惠券','sys','已婉拒');renderStaffNav();renderStaffContent();
   }
   catch(e){alert(e?.publicMessage||e?.message||'拒絕預約儲存失敗');} finally{endAction('decline_'+id);}
@@ -2487,7 +2521,7 @@ let cancelConfirmId=null;
 async function cancelAccepted(id){
   if(cancelConfirmId===id){
     if(!beginAction('cancel_'+id)) return; const b=bookings.find(x=>x.id===id);
-    try{ if(b){const result=await lineApiRequest('/api/bookings/cancel',{actorKind:'employee',actor:{id:cur.user.id,password:cur.user.pw},bookingId:id});Object.assign(b,result.booking);} cancelConfirmId=null; toast('✕ 已取消預約：'+(b?b.name:''),'sys','取消預約'); renderStaffNav(); renderStaffContent(); }
+    try{ if(b){const result=await lineApiRequest('/api/bookings/cancel',{actorKind:'employee',actor:lineCurrentActor(),bookingId:id});Object.assign(b,result.booking);} cancelConfirmId=null; toast('✕ 已取消預約：'+(b?b.name:''),'sys','取消預約'); renderStaffNav(); renderStaffContent(); }
     catch(e){ cancelConfirmId=null;alert(e?.publicMessage||e?.message||'取消預約儲存失敗'); }
     finally{ endAction('cancel_'+id); }
   }else{
@@ -2565,7 +2599,8 @@ function couponDateText(c){
   return '無指定到期日';
 }
 async function claimCouponForCustomer(customer,code){
-  const response=await fetch(LINE_CONFIG.backendUrl+'/api/coupons/claim',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({customerId:customer.id,password:customer.pw,code:cleanText(code,30).toUpperCase()})});
+  const cpHeaders={'Content-Type':'application/json'};if(cur&&cur.sessionToken)cpHeaders['Authorization']='Bearer '+cur.sessionToken;
+  const response=await fetch(LINE_CONFIG.backendUrl+'/api/coupons/claim',{method:'POST',headers:cpHeaders,body:JSON.stringify(cur&&cur.sessionToken?{customerId:customer.id,code:cleanText(code,30).toUpperCase()}:{customerId:customer.id,password:customer.pw,code:cleanText(code,30).toUpperCase()})});
   const result=await response.json().catch(()=>({}));
   if(!response.ok)throw new Error(result.error||'優惠券領取失敗');
   return result.coupon;
@@ -2671,7 +2706,7 @@ async function cancelMyBooking(id){
   if(!beginAction('custcancel_'+id)) return;
   const b=bookings.find(x=>x.id===id); if(!b){endAction('custcancel_'+id);return;}
   try{
-    const result=await lineApiRequest('/api/bookings/cancel',{actorKind:'customer',actor:{id:cur.user.id,password:cur.user.pw},bookingId:id});
+    const result=await lineApiRequest('/api/bookings/cancel',{actorKind:'customer',actor:lineCurrentActor(),bookingId:id});
     Object.assign(b,result.booking);if(result.customer){cur.user={...cur.user,coupons:result.customer.coupons};const local=customers.find(c=>c.id===cur.user.id);if(local)local.coupons=result.customer.coupons;}
     toast('預約已取消，相關到店提醒已撤銷','sys','取消成功'); renderMyBookings();
   }catch(e){ alert(e?.publicMessage||e?.message||'取消預約儲存失敗，請確認網路後再試'); }
@@ -3121,7 +3156,7 @@ function renderManualBook(){
       一般客人手機可留空；若選擇「會員」，手機號碼為必填，供後續預約簡訊使用
   </div>
   <div class="manual-form">
-    <div class="fg"><label class="flbl" for="mb-member-id">指定既有註冊會員（選填，明確指定才發 LINE 確認）</label><select class="finp" id="mb-member-id" onchange="if(this.value){const m=customers.find(c=>c.id===this.value);if(m){document.getElementById('mb-name').value=m.name||'';document.getElementById('mb-phone').value=m.phone||'';}}"><option value="">現場客／不指定會員帳號（不自動發 LINE）</option>${customers.filter(c=>c&&c.pw).map(c=>`<option value="${esc(c.id)}">${esc(c.name)}（${esc(c.phone||c.id)}）${c.lineBound?'・已綁LINE':''}</option>`).join('')}</select></div>
+    <div class="fg"><label class="flbl" for="mb-member-id">指定既有註冊會員（選填，明確指定才發 LINE 確認）</label><select class="finp" id="mb-member-id" onchange="if(this.value){const m=customers.find(c=>c.id===this.value);if(m){document.getElementById('mb-name').value=m.name||'';document.getElementById('mb-phone').value=m.phone||'';}}"><option value="">現場客／不指定會員帳號（不自動發 LINE）</option>${customers.filter(c=>c&&(c.hasLoginAccount||c.pw)).map(c=>`<option value="${esc(c.id)}">${esc(c.name)}（${esc(c.phone||c.id)}）${c.lineBound?'・已綁LINE':''}</option>`).join('')}</select></div>
     <div class="fg"><label class="flbl" for="mb-name">客人姓名 *</label><input class="finp" id="mb-name" placeholder="姓名"></div>
     <div class="fg"><label class="flbl" for="mb-phone">手機號碼（辦會員必填）</label><input class="finp" id="mb-phone" placeholder="09xx-xxx-xxx；非會員可留空" type="tel" inputmode="numeric" maxlength="14"><div style="font-size:10px;color:var(--text3);margin-top:4px">會員需填台灣 09 開頭的 10 碼手機號碼</div></div>
     <div class="fg"><label class="flbl" for="mb-line">LINE ID（選填）</label><input class="finp" id="mb-line" placeholder="@line_id"></div>
@@ -3188,23 +3223,19 @@ async function submitManual(){
     const memberCustomerId=(document.getElementById('mb-member-id')?.value||'').trim();
     const itemId=svcId==='custom'?('custom_'+parseInt(priceStr)):parseInt(svcId);
     const manualPayload={
-      id:bId,memberCustomerId,name,phone:storedPhone,
+      id:bId,memberCustomerId,name,phone:storedPhone,syncCustomerRecord:true,
       items:[{id:itemId,name:cleanText(svcName,100),durationMinutes,price:priceVal}],
       dateKey:dp.key,time,bed,therapistId:therapistId==='none'?null:therapistId,supportId:supportId||null,
       lineId:cleanText(document.getElementById('mb-line').value,80),
       note:note+(isNew?' ★新客人':isMember?' ★會員':''),isNew,isMember
     };
-    const created=await lineApiRequest('/api/bookings/manual',{actor:{id:cur.user.id,password:cur.user.pw},booking:manualPayload});
+    const created=await lineApiRequest('/api/bookings/manual',{actor:lineCurrentActor(),booking:manualPayload});
     b=created.booking;bookings.unshift(b);
-    let c=customers.find(c=>storedPhone&&customerPhoneKey(c.phone)===customerPhoneKey(storedPhone));
-    const wasMember=!!(c&&c.isMember),createdAt=new Date().toISOString();let customerSaved=true,welcomeNotice='';
-    if(storedPhone&&!c){
-      c={id:'C'+Date.now().toString(36).toUpperCase(),name,phone:storedPhone,pw:'',lineId:b.lineId,coupons:[],accountType:'manual',bookCount:1,isNew:true,isMember,memberSince:isMember?createdAt:null,phoneVerified:false,createdAt};customers.push(c);
-      try{await saveCustomer(c);}catch(e){customerSaved=false;console.warn('新客資料儲存失敗',e);toast('預約已建立，但新客資料未同步，請稍後再試','sys','客人資料');}
-    }else if(c){
-      c.bookCount=(c.bookCount||0)+1;if(c.bookCount>=3)c.isVip=true;
-      if(isMember){c.isMember=true;c.memberSince=wasMember?(c.memberSince||createdAt):createdAt;c.phone=storedPhone;if(c.phoneVerified!==true)c.phoneVerified=false;}
-      try{await saveCustomer(c);}catch(e){customerSaved=false;console.warn('客人累計資料儲存失敗',e);}
+    let c=created.customer||customers.find(row=>storedPhone&&customerPhoneKey(row.phone)===customerPhoneKey(storedPhone));
+    const wasMember=created.wasMember===true;let customerSaved=!!created.customer,welcomeNotice='';
+    if(created.customer){
+      const existingIdx=customers.findIndex(row=>row.id===created.customer.id);
+      if(existingIdx>=0)Object.assign(customers[existingIdx],created.customer);else customers.push(created.customer);
     }
     if(isMember&&c&&!wasMember&&customerSaved){
       try{const welcomeResult=await claimWelcomeCouponForMember(c),welcome=welcomeResult.coupon;if(welcome){c.coupons=(c.coupons||[]).some(item=>item&&item.id===welcome.id)?c.coupons:[...(c.coupons||[]),welcome];welcomeNotice='，9 折體驗券已發送';}else if(welcomeResult.alreadyIssued)welcomeNotice='，此手機已領過體驗券';}
@@ -3369,7 +3400,7 @@ function renderCustomers(){
   if(!isBossSession())return bossOnlyMessage();
   const list=buildCustomerRows();
   if(!list.length) return '<div class="empty"><div class="empty-ico">👥</div>尚無客人資料</div>';
-  const accountCount=list.filter(r=>r.account&&r.account.pw).length;
+  const accountCount=list.filter(r=>r.account&&(r.account.hasLoginAccount||r.account.pw)).length;
   const distributable=couponCampaigns.filter(c=>couponCampaignStatus(c).label==='啟用中');
   if(!distributable.some(c=>(c.code||c.id)===customerCouponCampaignCode))customerCouponCampaignCode=distributable.length?(distributable[0].code||distributable[0].id):'';
   const campaignOptions=distributable.map(c=>'<option value="'+esc(c.code||c.id)+'" '+((c.code||c.id)===customerCouponCampaignCode?'selected':'')+'>'+esc(c.name||c.code||c.id)+'｜'+esc(couponValueText(c))+(c.autoIssue?'（系統自動券）':'')+'</option>').join('');
@@ -3386,7 +3417,7 @@ function renderCustomers(){
     const tierLbl={vip:'⭐ VIP',regular:'回頭客',new:'新客人'};
     const tierClass={vip:'cb-vip',regular:'cb-regular',new:'cb-new'};
     const lineInfo=c.lineId?' ・ '+esc(c.lineId):'';
-    const encoded=encodeURIComponent(c.key),accountEncoded=c.account?encodeURIComponent(c.account.id):'',isRegistered=!!(c.account&&c.account.pw),canReceiveCoupon=!!(c.account&&/^09\d{8}$/.test(customerPhoneKey(c.account.phone))),accountBadge=isRegistered?'<span style="font-size:9px;background:#edf9f0;color:var(--green);padding:2px 6px;border-radius:10px;margin-left:4px">可登入</span>':c.account?'<span style="font-size:9px;background:#f5f5f5;color:var(--text3);padding:2px 6px;border-radius:10px;margin-left:4px">現場資料</span>':'<span style="font-size:9px;background:#fff8e0;color:#9a6500;padding:2px 6px;border-radius:10px;margin-left:4px">僅歷史紀錄</span>',memberBadge=c.account&&c.account.isMember?'<span style="font-size:9px;background:#f3edff;color:var(--pu);padding:2px 6px;border-radius:10px;margin-left:4px">會員</span>':'';
+    const encoded=encodeURIComponent(c.key),accountEncoded=c.account?encodeURIComponent(c.account.id):'',isRegistered=!!(c.account&&(c.account.hasLoginAccount||c.account.pw)),canReceiveCoupon=!!(c.account&&/^09\d{8}$/.test(customerPhoneKey(c.account.phone))),accountBadge=isRegistered?'<span style="font-size:9px;background:#edf9f0;color:var(--green);padding:2px 6px;border-radius:10px;margin-left:4px">可登入</span>':c.account?'<span style="font-size:9px;background:#f5f5f5;color:var(--text3);padding:2px 6px;border-radius:10px;margin-left:4px">現場資料</span>':'<span style="font-size:9px;background:#fff8e0;color:#9a6500;padding:2px 6px;border-radius:10px;margin-left:4px">僅歷史紀錄</span>',memberBadge=c.account&&c.account.isMember?'<span style="font-size:9px;background:#f3edff;color:var(--pu);padding:2px 6px;border-radius:10px;margin-left:4px">會員</span>':'';
     out += '<div class="cust-row">'
       +'<div class="cust-av">'+esc((c.name||'?')[0])+'</div>'
       +'<div class="cust-info">'
@@ -3414,7 +3445,7 @@ function toggleCustomerHistory(encodedKey){
 async function deleteCustomerAccount(customerId){
   if(!requireBoss('刪除客人帳號'))return;
   const customer=customers.find(c=>c.id===customerId);if(!customer){alert('找不到此客人帳號');return;}
-  if(!confirm('確定刪除「'+customer.name+'」的'+(customer.pw?'登入帳號':'客人資料')+'？\n\n預約、已完成消費與報表歷史都會保留；未使用優惠券會隨帳號移除。'))return;
+  if(!confirm('確定刪除「'+customer.name+'」的'+((customer.hasLoginAccount||customer.pw)?'登入帳號':'客人資料')+'？\n\n預約、已完成消費與報表歷史都會保留；未使用優惠券會隨帳號移除。'))return;
   const recoveryCode=await requestManagementCode('刪除「'+customer.name+'」');if(!recoveryCode)return;
   if(!beginAction('delete_customer_'+customerId))return;
   try{
@@ -3716,45 +3747,28 @@ function confirmEnd(bookId){
 async function startService(bookId){
   if(!beginAction('start_'+bookId))return; const b=bookings.find(x=>x.id===bookId);if(!b){endAction('start_'+bookId);return;}
   try{
-    const startedAt=Date.now(),startedTime=now(),updated=await updateBookingAtomic(bookId,current=>{
-      if(current.status!=='accepted'||current.startTime){const er=new Error('STATE_CHANGED');er.code='booking-state-changed';throw er;}
-      if(!canManageBookingsSession()&&current.acceptedBy!==cur.user.id){const er=new Error('NOT_OWNER');er.code='not-owner';throw er;}
-      const duration=bookingDurationMins(current);
-      return {...current,startTime:startedTime,startTimestamp:startedAt,startDateKey:todayKey(),endTime:null,endTimestamp:null,durMins:duration,durationMinutes:duration,extraMins:Number(current.extraMins)||0};
-    });
-    Object.assign(b,updated);
+    const res=await lineApiRequest('/api/bookings/start',{actor:lineCurrentActor(),bookingId:bookId});
+    Object.assign(b,res.booking);
     if(staffBusy(b))toast('服務已開始，預計結束時間與師傅的其他預約重疊，請確認後續安排','sys','師傅時段提醒');
     if(b.bed){
-      try{await reserveBedSlot(b,{force:true});}
-      catch(lockErr){console.warn('服務開始後床位鎖同步失敗',lockErr);toast('服務已開始，但床位同步失敗，請留意後續安排','sys','床位提醒');}
       const bi=bookingInterval(b),affected=bookings.filter(x=>x.id!==bookId&&Number(x.bed)===Number(b.bed)&&bookingDateKey(x)===bookingDateKey(b)&&isActiveBooking(x)).filter(x=>{const xi=bookingInterval(x);return intervalsOverlap(bi.start,bi.end,xi.start,xi.end);});
       if(affected.length)toast('⚠️ 實際開始時間與同床位其他預約重疊，請立即確認','sys','床位衝突');
     }
     timerAlertsShown.delete(bookId);toast('▶️ 打單開始：'+b.name+' / '+b.svc,'sys','服務開始');renderStaffContent();startTimerLoop();
   }
-  catch(e){if(e?.code==='therapist-conflict')alert(e.publicMessage);else if(e&&e.code==='not-owner')alert('只能開始自己承接的服務');else if(e&&e.code==='booking-state-changed')alert('此預約已在其他裝置開始或狀態已變更');else alert('開始服務儲存失敗，請確認網路後再試');}
+  catch(e){alert(e?.publicMessage||e?.message||'開始服務儲存失敗，請確認網路後再試');}
   finally{endAction('start_'+bookId);}
 }
 
 async function endService(bookId){
   if(!beginAction('end_'+bookId))return; const b=bookings.find(x=>x.id===bookId);if(!b){endAction('end_'+bookId);return;}
   try{
-    const endedAt=Date.now(),endedTime=now(),result=await updateBookingAndCouponAtomic(bookId,current=>{
-      if(current.status!=='accepted'||!current.startTime||current.endTime){const er=new Error('STATE_CHANGED');er.code='booking-state-changed';throw er;}
-      if(!canManageBookingsSession()&&current.acceptedBy!==cur.user.id){const er=new Error('NOT_OWNER');er.code='not-owner';throw er;}
-      const startMs=bookingStartMs(current),basePrice=bookingPayablePrice(current),originalPrice=Number(current.subtotalPrice!==undefined?current.subtotalPrice:current.price)||0,bookedMins=bookingDurationMins(current)+(Number(current.extraMins)||0);
-      // 切單代表整套服務完成：不因提早切單而按分鐘比例減價。
-      // 實際經過時間另存供查核；應收金額採完整服務價，若有優惠券再扣除其鎖定折抵。
-      const actualElapsedMins=startMs?Math.max(0,Math.round((endedAt-startMs)/60000)):bookedMins;
-      const actualMins=bookedMins,completedMins=bookedMins,finalPrice=basePrice;
-      return {...current,endTime:endedTime,endTimestamp:endedAt,status:'done',actualElapsedMins,actualMins,completedMins,finalPrice,priceDiff:finalPrice-originalPrice};
-    },'consume');
+    const result=await lineApiRequest('/api/bookings/finish',{actor:lineCurrentActor(),bookingId:bookId});
     Object.assign(b,result.booking);
     const bookedMins=bookingDurationMins(b)+(Number(b.extraMins)||0);
     const msg='⏹️ 切單：'+b.name+' ・ 完成 '+bookedMins+'分\n應收：NT$'+b.finalPrice+'（完整計價'+(b.coupon?'，優惠券已核銷':'')+'）';
-    if(b.bed){try{await reserveBedSlot(b,{force:true});}catch(lockErr){console.warn('切單後床位鎖同步失敗',lockErr);toast('切單已完成，但床位同步失敗','sys','床位提醒');}}
     timerAlertsShown.delete(bookId);toast(msg,'sys','服務結束');renderStaffContent();startTimerLoop();
-  }catch(e){if(e&&e.code==='not-owner')alert('只能結束自己承接的服務');else if(e&&e.code==='booking-state-changed')alert('此服務已在其他裝置結束或狀態已變更');else alert('切單資料儲存失敗，請確認網路後再試一次');}
+  }catch(e){alert(e?.publicMessage||e?.message||'切單資料儲存失敗，請確認網路後再試一次');}
   finally{endAction('end_'+bookId);}
 }
 
@@ -3815,20 +3829,15 @@ async function addTime(bookId, mins){
   const b=bookings.find(x=>x.id===bookId); if(!b){endAction('addtime_'+bookId);return;}
   mins=Number(mins);if(!Number.isInteger(mins)||mins<=0||mins>720){alert('加時分鐘需為 1–720 分鐘');endAction('addtime_'+bookId);return;}
   try{
-    const updated=await updateBookingAtomic(bookId,current=>{
-      if(current.status!=='accepted'||current.endTime){const er=new Error('STATE_CHANGED');er.code='booking-state-changed';throw er;}
-      if(!canManageBookingsSession()&&current.acceptedBy!==cur.user.id){const er=new Error('NOT_OWNER');er.code='not-owner';throw er;}
-      const extra=(Number(current.extraMins)||0)+mins;if(extra>1440){const er=new Error('TOO_MUCH_TIME');er.code='too-much-time';throw er;}return {...current,extraMins:extra};
-    });
-    Object.assign(b,updated);
-    if(b.bed){try{await reserveBedSlot(b,{force:true});}catch(lockErr){console.warn('加時後床位鎖同步失敗',lockErr);toast('加時已儲存，但床位同步失敗','sys','床位提醒');}}
+    const res=await lineApiRequest('/api/bookings/add-time',{actor:lineCurrentActor(),bookingId:bookId,mins});
+    Object.assign(b,res.booking);
     timerAlertsShown.delete(bookId);
     toast('⏱️ 加時 '+mins+' 分鐘 → '+b.name+' 共加 '+b.extraMins+' 分','sys','加時');
     const bi=bookingInterval(b);
     const affected=bookings.filter(x=>x.id!==bookId&&Number(x.bed)===Number(b.bed)&&bookingDateKey(x)===bookingDateKey(b)&&x.status!=='declined').filter(x=>{const xi=bookingInterval(x);return intervalsOverlap(bi.start,bi.end,xi.start,xi.end);});
     if(affected.length>0) toast('⚠️ 注意：同床位後續客人可能受影響，請確認','sys','床位提醒');
     renderStaffContent(); if(b.startTime&&!b.endTime)startTimerLoop();
-  }catch(e){if(e?.code==='therapist-conflict')alert(e.publicMessage);else if(e&&e.code==='not-owner')alert('只能替自己承接的服務加時');else if(e&&e.code==='booking-state-changed')alert('服務已完成或狀態已變更，無法加時');else if(e&&e.code==='too-much-time')alert('累計加時不可超過 1440 分鐘');else alert('加時資料儲存失敗，請確認網路後再試');}
+  }catch(e){alert(e?.publicMessage||e?.message||'加時資料儲存失敗，請確認網路後再試');}
   finally{endAction('addtime_'+bookId);}
 }
 
@@ -4120,7 +4129,7 @@ async function doSaveEdit(newName,newPhone,newSvc,dp,newTime,newBed,newNote,newT
     if(newSvc!==b.svc){alert('請使用「更換服務」修改服務、分鐘與費用');return;}
     if(b.coupon&&((b.coupon.validFrom&&dp.key<b.coupon.validFrom)||(b.coupon.validUntil&&dp.key>b.coupon.validUntil))){alert('新日期超出已鎖定優惠券的有效期，請改選有效期內日期，或先取消此預約讓優惠券退回。');return;}
     const changes={name:newName,phone:newPhone,dateKey:dp.key,time:newTime||b.time,bed:newBed,note:newNote,therapistId:newThId};
-    const res=await lineApiRequest('/api/bookings/edit',{actor:{id:cur.user.id,password:cur.user.pw},bookingId:editId,expectedUpdated:b._updated,force:!!force,changes});
+    const res=await lineApiRequest('/api/bookings/edit',{actor:lineCurrentActor(),bookingId:editId,expectedUpdated:b._updated,force:!!force,changes});
     Object.assign(b,res.booking);
     toast('✅ 已修改：'+b.name+' / '+b.date+' '+b.time+(newThName?' ・ 師傅→'+newThName:'')+(res.scheduleChanged?'（改期通知已由後端排程）':''),'sys','修改成功');closeEditModal();renderStaffContent();
   }catch(e){alert(e?.publicMessage||e?.message||'修改預約儲存失敗，請確認網路後再試一次');}
@@ -4212,6 +4221,6 @@ document.addEventListener('click', function(e){
     <div id="clock-log-body"></div>
   </div>
 </div>
-<footer id="system-version-footer">元氣堂傳統整復推拿 <span>／</span> 系統 v2.2.0 · 介面 2026.12</footer>
+<footer id="system-version-footer">元氣堂傳統整復推拿 <span>／</span> 系統 v2.2.1 · 介面 2026.12</footer>
 </body>
 </html>

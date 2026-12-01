@@ -7,10 +7,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const express = require('express');
 
+const { createAuthSessionService } = require('../auth-session-service');
+const { migrateCollection } = require('../migrate-account-credentials');
 const { createLineNotificationService, installLineRoutes, formatTaipeiDateTime } = require('../line-notification-service');
 const { createBookingWriteService, installBookingWriteRoutes } = require('../booking-write-api');
 const { createBookingCorrectionService } = require('../booking-correction-api');
-const { createAccountSupportService } = require('../account-support-api');
+const { createAccountSupportService, installAccountSupportRoutes } = require('../account-support-api');
 const C = require('../booking-correction');
 
 const TEST_SECRET = 'test-only-line-channel-secret';
@@ -18,6 +20,7 @@ const TEST_TOKEN = 'test-only-line-channel-token';
 const TEST_ADMIN_CODE = 'test-only-boss-code';
 const BOSS = { id: 'boss', password: 'test-boss-password' };
 const MANAGER = { id: 'manager', password: 'test-manager-password' };
+const STAFF = { id: 'staff26', password: 'test-staff-password' };
 const CUST_A = { id: 'CA', password: 'pw-customer-a' };
 const CUST_B = { id: 'CB', password: 'pw-customer-b' };
 const FOOT_ITEM = { id: 7, name: '腳底按摩筋膜調理放鬆', price: 900, durationMinutes: 60, durationLabel: '60分' };
@@ -28,8 +31,10 @@ class MemoryDb {
     this.records = new Map(Object.entries({
       'employees/boss': { id: 'boss', pw: BOSS.password, role: 'boss', name: '郭老師', therapistId: 'T_GUO' },
       'employees/manager': { id: 'manager', pw: MANAGER.password, role: 'manager', name: '櫃檯管理', therapistId: 'T026' },
+      'employees/staff26': { id: 'staff26', pw: STAFF.password, role: 'staff', name: '26號', therapistId: 'T043' },
       'customers/CA': { id: 'CA', name: '王小明', phone: '0911111111', pw: CUST_A.password, isMember: true, coupons: [] },
       'customers/CB': { id: 'CB', name: '陳小華', phone: '0922222222', pw: CUST_B.password, isMember: true, coupons: [] },
+      'customers/C_LEGACY': { id: 'C_LEGACY', name: '舊會員老王', phone: '', pw: 'pw-legacy-old', isMember: true, coupons: [] },
       'customers/C_UNBOUND': { id: 'C_UNBOUND', name: '未綁定客', phone: '0933333333', pw: 'pw-unbound', isMember: true, coupons: [] },
       ...seed
     }).map(([k, v]) => [k, structuredClone(v)]));
@@ -171,13 +176,16 @@ function buildFixture({
   allowlistUserIds = '',
   cutoffAtIso = '',
   nowMs = Date.parse('2026-12-08T02:00:00Z'),
-  lineOverrides = {}
+  lineOverrides = {},
+  migrateOnLogin = false,
+  allowLegacyActorPassword = true
 } = {}) {
   let currentNow = nowMs;
   const clock = () => currentNow;
   const setNow = ms => { currentNow = ms; };
   const db = new MemoryDb(seed);
   const fakeLine = createFakeLineClient(lineOverrides);
+  const authService = createAuthSessionService({ db, clock, migrateOnLogin, allowLegacyActorPassword });
   const lineService = createLineNotificationService({
     db,
     channelAccessToken: TEST_TOKEN,
@@ -188,13 +196,15 @@ function buildFixture({
     defaultDeliveryMode: deliveryMode,
     defaultAllowlistUserIds: allowlistUserIds,
     cutoffAtIso,
+    authService,
+    autoDrain: false,
     lineClient: fakeLine,
     clock
   });
-  const bookingWrite = createBookingWriteService({ db, lineService, clock });
-  const correction = createBookingCorrectionService({ db, managementCode: TEST_ADMIN_CODE, lineService, clock });
-  const accountSupport = createAccountSupportService({ db, managementCode: TEST_ADMIN_CODE, clock });
-  return { db, fakeLine, lineService, bookingWrite, correction, accountSupport, clock, setNow };
+  const bookingWrite = createBookingWriteService({ db, lineService, authService, clock });
+  const correction = createBookingCorrectionService({ db, managementCode: TEST_ADMIN_CODE, lineService, authService, clock });
+  const accountSupport = createAccountSupportService({ db, managementCode: TEST_ADMIN_CODE, authService, clock, migrateOnLogin });
+  return { db, fakeLine, authService, lineService, bookingWrite, correction, accountSupport, clock, setNow };
 }
 
 async function bindUser(f, { customer, lineUserId }) {
@@ -323,6 +333,45 @@ test('Webhook validates signature, deduplicates webhookEventId, and handles foll
   assert.equal(f.db.records.get('lineBindings/CB').status, 'unbound');
 });
 
+test('Render env dry_run is a hard kill switch: zero LINE pushes even when Firestore lineSettings is live', async () => {
+  const f = buildFixture({
+    deliveryMode: 'dry_run',
+    seed: {
+      'lineSettings/config': {
+        enabled: true,
+        deliveryMode: 'live',
+        reminderLeadMinutes: 120
+      }
+    }
+  });
+  await bindUser(f, { customer: CUST_A, lineUserId: 'U_LINE_A' });
+
+  // Also explicitly switch DB settings to live via admin API
+  await f.lineService.updateAdminSettings({ enabled: true, deliveryMode: 'live' });
+  assert.equal(f.db.records.get('lineSettings/config').deliveryMode, 'live');
+  assert.equal(f.lineService.effectiveDeliveryModeFor('live'), 'dry_run');
+
+  await f.bookingWrite.createCustomerBooking({
+    actor: CUST_A,
+    booking: { id: 'B_HARD_DRY', dateKey: '2026-12-08', time: '15:00', bed: 1, items: [FOOT_ITEM] }
+  });
+  const run = await f.lineService.processDueJobs({ limit: 20 });
+  assert.equal(run.processed, 2);
+  assert.equal(f.fakeLine.sentPushes.length, 0, 'Render env dry_run must force zero LINE push calls even if DB is live');
+
+  const jobs = [...f.db.records.values()].filter(v => v && v.bookingId === 'B_HARD_DRY');
+  assert.equal(jobs.length, 2);
+  for (const job of jobs) {
+    assert.equal(job.status, 'dry_run_logged');
+    assert.equal(job.forcedByEnv, true);
+  }
+
+  const adminStatus = await f.lineService.getAdminStatus();
+  assert.equal(adminStatus.settings.deliveryMode, 'live');
+  assert.equal(adminStatus.settings.effectiveDeliveryMode, 'dry_run');
+  assert.equal(adminStatus.settings.envDryRunLocked, true);
+});
+
 test('Interleaved bookings isolate customers A and B, mask staff group messages, and honor dry_run default', async () => {
   const f = buildFixture({ deliveryMode: 'dry_run' });
   await bindUser(f, { customer: CUST_A, lineUserId: 'U_LINE_A' });
@@ -357,7 +406,7 @@ test('Interleaved bookings isolate customers A and B, mask staff group messages,
   assert.ok(!staffAJob.messageText.includes('私密備註不可進群'));
 });
 
-test('Lifecycle: accept -> 2h reminder -> reschedule cancels old reminder -> cancel/decline; manual booking skips walk-ins', async () => {
+test('Lifecycle: accept -> 2h reminder -> reschedule cancels old reminder -> cancel/decline; isolate walk-in manual booking from prior booking', async () => {
   const f = buildFixture({ deliveryMode: 'live' });
   await bindUser(f, { customer: CUST_A, lineUserId: 'U_LINE_A' });
 
@@ -405,28 +454,41 @@ test('Lifecycle: accept -> 2h reminder -> reschedule cancels old reminder -> can
   assert.equal(f.fakeLine.sentPushes.length, 1);
   assert.match(f.fakeLine.sentPushes[0].messages[0].text, /到店提醒/);
 
+  // Last-minute booking (15:30, 25 mins away): drain its confirmation cleanly before testing walk-in isolation
   f.fakeLine.sentPushes.length = 0;
   await f.bookingWrite.createCustomerBooking({
     actor: CUST_A,
     booking: { id: 'B_LASTMIN', dateKey: '2026-12-08', time: '15:30', bed: 2, items: [FOOT_ITEM] }
   });
   await f.bookingWrite.acceptBooking({ actor: MANAGER, bookingId: 'B_LASTMIN', therapistId: 'T026' });
-  const lastMinReminders = [...f.db.records.values()].filter(v => v && v.eventType === 'booking_reminder' && v.bookingId === 'B_LASTMIN');
-  assert.equal(lastMinReminders.length, 0);
+  await f.lineService.processDueJobs();
+  const lastMinJobs = [...f.db.records.values()].filter(v => v && v.bookingId === 'B_LASTMIN');
+  assert.equal(lastMinJobs.filter(j => j.eventType === 'booking_reminder').length, 0, 'last-minute booking skips reminder');
+  assert.equal(lastMinJobs.filter(j => j.eventType === 'booking_confirmed' && j.status === 'accepted_by_line').length, 1);
 
+  // Walk-in manual booking (isolated by bookingId B_WALKIN) must enqueue & send zero notifications to CA
   f.fakeLine.sentPushes.length = 0;
-  await f.bookingWrite.createManualBooking({
+  const walkinRes = await f.bookingWrite.createManualBooking({
     actor: MANAGER,
     booking: { id: 'B_WALKIN', name: '王小明', phone: '0911111111', dateKey: '2026-12-09', time: '14:00', bed: 1, items: [FOOT_ITEM] }
   });
+  assert.equal(walkinRes.booking.custId, 'MANUAL');
+  assert.equal(walkinRes.notificationJobs.length, 0);
   await f.lineService.processDueJobs();
+  const walkinJobs = [...f.db.records.values()].filter(v => v && v.bookingId === 'B_WALKIN');
+  assert.equal(walkinJobs.length, 0);
   assert.equal(f.fakeLine.sentPushes.filter(p => p.to === 'U_LINE_A').length, 0);
 
+  // Explicit registered member manual booking (B_MEM_MAN) notifies once
+  f.fakeLine.sentPushes.length = 0;
   await f.bookingWrite.createManualBooking({
     actor: MANAGER,
     booking: { id: 'B_MEM_MAN', memberCustomerId: 'CA', name: '王小明', phone: '0911111111', dateKey: '2026-12-09', time: '16:00', bed: 1, items: [FOOT_ITEM] }
   });
   await f.lineService.processDueJobs();
+  const memManualJobs = [...f.db.records.values()].filter(v => v && v.bookingId === 'B_MEM_MAN' && v.eventType === 'booking_confirmed');
+  assert.equal(memManualJobs.length, 1);
+  assert.equal(memManualJobs[0].status, 'accepted_by_line');
   assert.equal(f.fakeLine.sentPushes.filter(p => p.to === 'U_LINE_A').length, 1);
 
   f.fakeLine.sentPushes.length = 0;
@@ -480,30 +542,32 @@ test('Booking correction notifies unfinished service changes but NEVER notifies 
   assert.equal(f.fakeLine.sentPushes.length, 0);
 });
 
-test('Concurrent workers claim once, timeout retries keep identical X-Line-Retry-Key & handle 409, 429 quota stops retry, cutoff skips history', async () => {
-  let pushCall = 0;
-  const observedKeys = [];
+test('Concurrent workers finish all due jobs without duplicate sends, retry timeouts with same X-Line-Retry-Key & 409, stop on 429 quota, and respect cutoff', async () => {
+  const attemptsByRetryKey = new Map();
+  let triggerQuotaError = false;
   const f = buildFixture({
     deliveryMode: 'live',
     cutoffAtIso: '2026-12-08T01:00:00Z',
     lineOverrides: {
       async pushMessage({ to, messages, retryKey, sentPushes }) {
-        pushCall += 1;
-        observedKeys.push(retryKey);
-        if (pushCall === 1) {
-          const err = new Error('timeout');
-          err.code = 'ETIMEDOUT';
-          throw err;
-        }
-        if (pushCall === 2) {
-          const err = new Error('conflict');
-          err.response = { status: 409, data: { message: 'The request with the same retry key has already been accepted' } };
-          throw err;
-        }
-        if (pushCall === 3) {
+        const count = (attemptsByRetryKey.get(retryKey) || 0) + 1;
+        attemptsByRetryKey.set(retryKey, count);
+        if (triggerQuotaError) {
           const err = new Error('quota');
           err.response = { status: 429, data: { message: 'You have reached your monthly limit.' } };
           throw err;
+        }
+        if (to === 'U_LINE_A') {
+          if (count === 1) {
+            const err = new Error('timeout');
+            err.code = 'ETIMEDOUT';
+            throw err;
+          }
+          if (count === 2) {
+            const err = new Error('conflict');
+            err.response = { status: 409, data: { message: 'The request with the same retry key has already been accepted' } };
+            throw err;
+          }
         }
         sentPushes.push({ to, messages, retryKey });
         return { status: 200, data: {} };
@@ -517,24 +581,44 @@ test('Concurrent workers claim once, timeout retries keep identical X-Line-Retry
     booking: { id: 'B_RETRY', dateKey: '2026-12-08', time: '18:00', bed: 1, items: [FOOT_ITEM] }
   });
 
+  // Two competing workers (limit 1 each) must claim & process both due jobs with zero overlap
   const [w1, w2] = await Promise.all([
     f.lineService.processDueJobs({ workerId: 'W1', limit: 1 }),
     f.lineService.processDueJobs({ workerId: 'W2', limit: 1 })
   ]);
   assert.equal(w1.claimed + w2.claimed, 2);
+  const claimedKeys = [...w1.results, ...w2.results].map(r => r.jobKey);
+  assert.equal(new Set(claimedKeys).size, 2, 'two workers must never claim the same job');
 
+  const staffJobAfterRace = [...f.db.records.values()].find(v => v && v.bookingId === 'B_RETRY' && v.recipientRole === 'staff_group');
+  const custJobAfterRace = [...f.db.records.values()].find(v => v && v.bookingId === 'B_RETRY' && v.recipientRole === 'customer');
+  assert.equal(staffJobAfterRace.status, 'accepted_by_line');
+  assert.equal(attemptsByRetryKey.get(staffJobAfterRace.retryKey), 1, 'staff notification sent exactly once');
+  assert.equal(custJobAfterRace.status, 'pending', 'timed-out customer job rescheduled with backoff');
+
+  // Advance clock past backoff so timed-out customer job retries with SAME retryKey and gets 409 -> accepted_by_line
   f.setNow(f.clock() + 5 * 60 * 1000);
   await f.lineService.processDueJobs({ workerId: 'W3', limit: 10 });
-  const custJob = [...f.db.records.values()].find(v => v && v.bookingId === 'B_RETRY' && v.recipientRole === 'customer');
-  assert.equal(custJob.status, 'accepted_by_line');
-  assert.equal(observedKeys[0], custJob.retryKey);
+  const custJobAfterRetry = [...f.db.records.values()].find(v => v && v.bookingId === 'B_RETRY' && v.recipientRole === 'customer');
+  assert.equal(custJobAfterRetry.status, 'accepted_by_line');
+  assert.equal(attemptsByRetryKey.get(custJobAfterRetry.retryKey), 2, 'customer job retried with identical retryKey');
 
+  // Running another worker round must NOT resend either already-accepted notification
+  const extraRun = await f.lineService.processDueJobs({ workerId: 'W_EXTRA', limit: 10 });
+  assert.equal(extraRun.claimed, 0);
+  assert.equal(attemptsByRetryKey.get(staffJobAfterRace.retryKey), 1);
+  assert.equal(attemptsByRetryKey.get(custJobAfterRetry.retryKey), 2);
+
+  // Trigger 429 monthly quota exceeded -> failed immediately without blind retry
+  triggerQuotaError = true;
   await f.bookingWrite.acceptBooking({ actor: MANAGER, bookingId: 'B_RETRY', therapistId: 'T026' });
   await f.lineService.processDueJobs({ workerId: 'W4', limit: 10 });
   const confirmJob = [...f.db.records.values()].find(v => v && v.bookingId === 'B_RETRY' && v.eventType === 'booking_confirmed');
   assert.equal(confirmJob.status, 'failed');
   assert.equal(confirmJob.lastErrorCode, 'LINE_429_QUOTA_EXCEEDED');
 
+  // Cutoff check: historical booking created before cutoff must NOT enqueue any jobs
+  triggerQuotaError = false;
   f.setNow(Date.parse('2026-12-07T00:00:00Z'));
   const histRes = await f.bookingWrite.createCustomerBooking({
     actor: CUST_A,
@@ -544,6 +628,109 @@ test('Concurrent workers claim once, timeout retries keep identical X-Line-Retry
 
   assert.equal(formatTaipeiDateTime('2026-12-31', '23:30'), '12/31（四）23:30');
   assert.equal(formatTaipeiDateTime('2027-01-01', '00:15'), '01/01（五）00:15');
+});
+
+test('Trusted backend sessions, legacy login migration, directory isolation, in-store start/add-time/finish, and revocation', async t => {
+  const f = buildFixture({ deliveryMode: 'dry_run', migrateOnLogin: true, allowLegacyActorPassword: false });
+
+  // 1. Legacy customer without phone logs in by unique name -> auto-migrates plaintext pw to private accountCredentials & issues Bearer session
+  const legacyLogin = await f.accountSupport.login({ kind: 'customer', account: '舊會員老王', password: 'pw-legacy-old' });
+  assert.ok(legacyLogin.sessionToken);
+  assert.equal(legacyLogin.account.id, 'C_LEGACY');
+  assert.equal(legacyLogin.account.hasLoginAccount, true);
+  assert.equal('pw' in f.db.records.get('customers/C_LEGACY'), false, 'plaintext pw stripped from public customers doc');
+  assert.ok(f.db.records.get('accountCredentials/customer_C_LEGACY').passwordHash.startsWith('scrypt$'));
+
+  // 2. Batch migration script migrates remaining legacy employees & customers cleanly
+  const dryRes = await migrateCollection({ db: f.db, authService: f.authService, collectionName: 'employees', kind: 'employee', apply: false });
+  assert.equal(dryRes.migrated, 3);
+  const applyEmp = await migrateCollection({ db: f.db, authService: f.authService, collectionName: 'employees', kind: 'employee', apply: true });
+  assert.equal(applyEmp.migrated, 3);
+  assert.equal('pw' in f.db.records.get('employees/boss'), false);
+  assert.ok(f.db.records.get('accountCredentials/employee_boss').passwordHash.startsWith('scrypt$'));
+
+  // 3. HTTP routes enforce Bearer session when allowLegacyActorPassword is false, isolate customer directory, and support in-store punch-in/checkout
+  const app = express();
+  app.use(express.json({ verify(req, res, buf) { req.rawBody = Buffer.from(buf); } }));
+  const pass = (req, res, next) => next();
+  installAccountSupportRoutes({ app, service: f.accountSupport, loginLimiter: pass, adminLimiter: pass, recoveryLimiter: pass });
+  installBookingWriteRoutes({ app, service: f.bookingWrite, customerLimiter: pass, staffLimiter: pass });
+  installLineRoutes({
+    app,
+    lineService: f.lineService,
+    accountSupportService: f.accountSupport,
+    db: f.db,
+    customerLimiter: pass,
+    adminLimiter: pass,
+    webhookLimiter: pass
+  });
+  const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const post = (p, body, token) => fetch(url + p, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body)
+  });
+
+  // Login customer A and employee manager
+  const loginA = await (await post('/api/auth/login', { kind: 'customer', account: '0911111111', password: CUST_A.password })).json();
+  const loginMgr = await (await post('/api/auth/login', { kind: 'employee', account: MANAGER.id, password: MANAGER.password })).json();
+  const loginBoss = await (await post('/api/auth/login', { kind: 'employee', account: BOSS.id, password: BOSS.password })).json();
+  assert.ok(loginA.sessionToken && loginMgr.sessionToken && loginBoss.sessionToken);
+
+  // Without Bearer session, raw actor password is rejected when allowLegacyActorPassword=false
+  const noSession = await post('/api/bookings/create', {
+    actor: CUST_A,
+    booking: { id: 'B_NO_SESS', dateKey: '2026-12-08', time: '14:00', bed: 1, items: [FOOT_ITEM] }
+  });
+  assert.equal(noSession.status, 401);
+
+  // Customer directory ONLY returns self, never other customers or employees
+  const dirA = await (await post('/api/auth/directory', {}, loginA.sessionToken)).json();
+  assert.equal(dirA.employees.length, 0);
+  assert.equal(dirA.customers.length, 1);
+  assert.equal(dirA.customers[0].id, 'CA');
+  assert.ok(!JSON.stringify(dirA).includes('陳小華'));
+
+  // Employee directory returns employees & customers WITHOUT any password fields
+  const dirMgr = await (await post('/api/auth/directory', {}, loginMgr.sessionToken)).json();
+  assert.ok(dirMgr.employees.length >= 3);
+  assert.ok(dirMgr.customers.length >= 4);
+  assert.ok(!JSON.stringify(dirMgr).includes('"pw"'));
+
+  // Full Bearer-authenticated booking -> accept -> in-store start -> add-time -> finish (checkout)
+  const created = await post('/api/bookings/create', {
+    booking: { id: 'B_SESS_FLOW', dateKey: '2026-12-08', time: '14:00', bed: 1, items: [FOOT_ITEM] }
+  }, loginA.sessionToken);
+  assert.equal(created.status, 200);
+  const accepted = await post('/api/bookings/accept', { bookingId: 'B_SESS_FLOW', therapistId: 'T026' }, loginMgr.sessionToken);
+  assert.equal(accepted.status, 200);
+  const started = await post('/api/bookings/start', { bookingId: 'B_SESS_FLOW' }, loginMgr.sessionToken);
+  assert.equal(started.status, 200);
+  assert.ok((await started.json()).booking.startTime);
+  const added = await post('/api/bookings/add-time', { bookingId: 'B_SESS_FLOW', mins: 30 }, loginMgr.sessionToken);
+  assert.equal(added.status, 200);
+  assert.equal((await added.json()).booking.extraMins, 30);
+  const finished = await post('/api/bookings/finish', { bookingId: 'B_SESS_FLOW' }, loginMgr.sessionToken);
+  assert.equal(finished.status, 200);
+  const finishedData = await finished.json();
+  assert.equal(finishedData.booking.status, 'done');
+  assert.equal(finishedData.booking.finalPrice, 900);
+
+  // Boss password reset immediately revokes old customer session
+  const resetRes = await post('/api/admin/reset-account-password', {
+    kind: 'customer', targetId: 'CA', password: 'brand-new-password', passwordConfirm: 'brand-new-password', recoveryCode: TEST_ADMIN_CODE
+  }, loginBoss.sessionToken);
+  assert.equal(resetRes.status, 200);
+  const afterResetMe = await post('/api/auth/me', {}, loginA.sessionToken);
+  assert.equal(afterResetMe.status, 401);
+
+  // Explicit logout revokes session
+  const logoutRes = await post('/api/auth/logout', {}, loginMgr.sessionToken);
+  assert.equal(logoutRes.status, 200);
+  const afterLogoutMe = await post('/api/auth/me', {}, loginMgr.sessionToken);
+  assert.equal(afterLogoutMe.status, 401);
 });
 
 test('Allowlist mode restricts delivery to test users, boss routes require boss+code and hide raw lineUserId', async t => {
@@ -607,12 +794,21 @@ test('Allowlist mode restricts delivery to test users, boss routes require boss+
   assert.equal(data.quota.alertLevel, 'warning_80');
 });
 
-test('Firestore rules block client access to all private LINE collections and have default deny', () => {
+test('Firestore rules block client access to private auth & LINE collections, and strict rules block direct account/booking writes', () => {
+  const privateCols = [
+    'accountCredentials', 'authSessions',
+    'lineBindings', 'lineUserIndex', 'lineLinkSessions',
+    'lineLinkNonces', 'lineNotificationJobs', 'lineWebhookEvents', 'lineSettings'
+  ];
   for (const filename of ['firestore.rules', 'firestore.rules.strict']) {
     const content = fs.readFileSync(path.join(__dirname, '..', filename), 'utf8');
-    for (const col of ['lineBindings', 'lineUserIndex', 'lineLinkSessions', 'lineLinkNonces', 'lineNotificationJobs', 'lineWebhookEvents', 'lineSettings']) {
+    for (const col of privateCols) {
       assert.match(content, new RegExp(`match\\s+/${col}/\\{id\\}\\s*\\{[\\s\\S]*?allow\\s+read,\\s*write:\\s*if\\s+false;`), `${filename} protects ${col}`);
     }
     assert.match(content, /match\s+\/\{document=\*\*\}\s*\{[\s\S]*?allow\s+read,\s*write:\s*if\s+false;/, `${filename} default deny`);
   }
+  const strictContent = fs.readFileSync(path.join(__dirname, '..', 'firestore.rules.strict'), 'utf8');
+  assert.match(strictContent, /match\s+\/employees\/\{employeeId\}\s*\{\s*allow\s+read,\s*write:\s*if\s+false;\s*\}/);
+  assert.match(strictContent, /match\s+\/customers\/\{id\}\s*\{\s*allow\s+read,\s*write:\s*if\s+false;\s*\}/);
+  assert.match(strictContent, /match\s+\/bookings\/\{id\}\s*\{[\s\S]*?allow\s+create,\s*update,\s*delete:\s*if\s+false;/);
 });

@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const axios = require('axios');
 const C = require('./booking-correction');
+const { createAuthSessionService } = require('./auth-session-service');
 
 const TAIPEI_OFFSET_MS = 8 * 60 * 60 * 1000;
 const WEEKDAYS_ZH = ['日', '一', '二', '三', '四', '五', '六'];
@@ -16,6 +17,7 @@ const DEFAULT_EVENTS = Object.freeze({
   staff_notifications: true
 });
 const VALID_DELIVERY_MODES = new Set(['dry_run', 'allowlist', 'live']);
+const MODE_RANK = Object.freeze({ dry_run: 0, allowlist: 1, live: 2 });
 const DEFAULT_LEASE_MS = 120 * 1000;
 const DEFAULT_LINK_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_NONCE_TTL_MS = 10 * 60 * 1000;
@@ -258,15 +260,26 @@ function createLineNotificationService({
   defaultReminderLeadMinutes = Number(process.env.LINE_REMINDER_LEAD_MINUTES || DEFAULT_REMINDER_LEAD_MINUTES),
   webhookForwardUrl = process.env.LINE_WEBHOOK_FORWARD_URL || '',
   storePhone = DEFAULT_STORE_PHONE,
+  authService = null,
+  autoDrain = true,
   lineClient = null,
   httpClient = axios,
   clock = Date.now,
   uuid = () => crypto.randomUUID()
 }) {
   const api = lineClient || createLineHttpClient({ channelAccessToken, httpClient });
-  const initialMode = VALID_DELIVERY_MODES.has(defaultDeliveryMode) ? defaultDeliveryMode : 'dry_run';
+  const auth = authService || createAuthSessionService({ db, clock });
+  const envDeliveryMode = VALID_DELIVERY_MODES.has(defaultDeliveryMode) ? defaultDeliveryMode : 'dry_run';
+  const envDryRunLocked = envDeliveryMode === 'dry_run';
+  const initialMode = envDeliveryMode;
   const envAllowlist = parseList(defaultAllowlistUserIds);
   const envCutoffMs = cutoffAtIso ? Date.parse(cutoffAtIso) : NaN;
+
+  function effectiveDeliveryModeFor(dbMode) {
+    const normalizedDb = VALID_DELIVERY_MODES.has(dbMode) ? dbMode : envDeliveryMode;
+    // Render env acts as a strict upper ceiling; env=dry_run is a hard kill switch.
+    return MODE_RANK[envDeliveryMode] <= MODE_RANK[normalizedDb] ? envDeliveryMode : normalizedDb;
+  }
 
   function requireDb() {
     if (!db) throw fail(503, 'DATABASE_UNAVAILABLE', 'LINE 通知資料庫尚未連線');
@@ -331,19 +344,14 @@ function createLineNotificationService({
     return safeEqual(String(signatureHeader || ''), expected);
   }
 
-  async function verifyCustomerCredential(tx, customerId, password) {
-    const safeId = cleanId(customerId);
-    if (!safeId || typeof password !== 'string' || !password || password.length > 128) {
-      throw fail(403, 'CUSTOMER_AUTH_REQUIRED', '請先登入會員帳號再操作');
-    }
-    const ref = db.collection('customers').doc(safeId);
-    const snap = tx ? await tx.get(ref) : await ref.get();
-    if (!snap.exists) throw fail(404, 'CUSTOMER_NOT_FOUND', '找不到此會員帳號');
-    const data = snap.data() || {};
-    if (!data.pw || !safeEqual(password, data.pw)) {
-      throw fail(403, 'CUSTOMER_AUTH_FAILED', '會員登入驗證失敗，請重新登入');
-    }
-    return { id: snap.id, data, ref };
+  async function verifyCustomerCredential(tx, body = {}, req = null) {
+    return auth.authenticateInTx(tx, {
+      req,
+      body,
+      expectedKind: 'customer',
+      legacyId: body && body.customerId,
+      legacyPassword: body && body.password
+    });
   }
 
   function cutoffMsFrom(settings) {
@@ -583,10 +591,8 @@ function createLineNotificationService({
     return { handoffId, linkUrl };
   }
 
-  async function prepareAccountLink(body = {}) {
+  async function prepareAccountLink(body = {}, req = null) {
     requireDb();
-    const customerId = cleanId(body.customerId);
-    const password = String(body.password || '');
     const handoffId = String(body.handoffId || '').trim();
     const confirmConsent = body.confirmConsent === true;
     if (!handoffId || handoffId.length > 200) {
@@ -599,7 +605,7 @@ function createLineNotificationService({
     const nowMs = clock();
 
     return db.runTransaction(async tx => {
-      const { id: verifiedCustId, data: customer } = await verifyCustomerCredential(tx, customerId, password);
+      const { id: verifiedCustId, data: customer } = await verifyCustomerCredential(tx, body, req);
       const sessionRef = db.collection('lineLinkSessions').doc(handoffHash);
       const sessionSnap = await tx.get(sessionRef);
       if (!sessionSnap.exists) {
@@ -738,9 +744,9 @@ function createLineNotificationService({
     });
   }
 
-  async function getBindingStatus(body = {}) {
+  async function getBindingStatus(body = {}, req = null) {
     requireDb();
-    const { id: customerId } = await verifyCustomerCredential(null, body.customerId, body.password);
+    const { id: customerId } = await verifyCustomerCredential(null, body, req);
     const snap = await bindingRef(customerId).get();
     const data = snap.exists ? snap.data() : null;
     const active = !!(data && data.status === 'active' && data.lineUserId);
@@ -754,11 +760,11 @@ function createLineNotificationService({
     };
   }
 
-  async function updateBindingPreferences(body = {}) {
+  async function updateBindingPreferences(body = {}, req = null) {
     requireDb();
     const nowIso = new Date(clock()).toISOString();
     return db.runTransaction(async tx => {
-      const { id: customerId, data: customer, ref: custRef } = await verifyCustomerCredential(tx, body.customerId, body.password);
+      const { id: customerId, data: customer, ref: custRef } = await verifyCustomerCredential(tx, body, req);
       const bRef = bindingRef(customerId);
       const bSnap = await tx.get(bRef);
       if (!bSnap.exists || bSnap.data().status !== 'active') {
@@ -831,10 +837,10 @@ function createLineNotificationService({
     return { unbound: !!prev, cancelledJobs: pendingJobs.length };
   }
 
-  async function unbindCustomer(body = {}) {
+  async function unbindCustomer(body = {}, req = null) {
     requireDb();
     return db.runTransaction(async tx => {
-      const { id: customerId } = await verifyCustomerCredential(tx, body.customerId, body.password);
+      const { id: customerId } = await verifyCustomerCredential(tx, body, req);
       return unbindCustomerInternal(tx, customerId, 'customer_unbind');
     });
   }
@@ -1020,10 +1026,11 @@ function createLineNotificationService({
         return false;
       })
       .sort((a, b) => Number(a.data.scheduledAtMs || 0) - Number(b.data.scheduledAtMs || 0))
-      .slice(0, limit);
+      .slice(0, Math.max(limit * 4, limit + 25));
 
     const claimed = [];
     for (const candidate of candidates) {
+      if (claimed.length >= limit) break;
       const ref = jobRef(candidate.id);
       const job = await db.runTransaction(async tx => {
         const snap = await tx.get(ref);
@@ -1147,16 +1154,18 @@ function createLineNotificationService({
       }
       destination = binding.lineUserId;
     } else if (job.recipientRole === 'staff_group') {
-      destination = settings.deliveryMode === 'allowlist'
+      const resolvedForStaff = effectiveDeliveryModeFor(settings.deliveryMode);
+      destination = resolvedForStaff === 'allowlist'
         ? (settings.testStaffGroupId || testStaffGroupId || '')
         : (staffGroupId || '');
     }
 
-    const mode = settings.deliveryMode;
+    const mode = effectiveDeliveryModeFor(settings.deliveryMode);
     if (mode === 'dry_run') {
       return finalizeJob(job.jobKey, workerId, {
         status: 'dry_run_logged',
         deliveryMode: 'dry_run',
+        forcedByEnv: envDryRunLocked && settings.deliveryMode !== 'dry_run',
         deliveredAtMs: nowMs,
         lastErrorCode: null,
         lastErrorMessage: null
@@ -1257,7 +1266,7 @@ function createLineNotificationService({
   }
 
   function triggerImmediateDrain() {
-    if (!db) return;
+    if (!db || !autoDrain) return;
     setImmediate(() => {
       processDueJobs({ limit: 15 }).catch(err => {
         console.warn('即時通知派送失敗（將由排程補償）:', err && err.message ? err.message : err);
@@ -1266,7 +1275,7 @@ function createLineNotificationService({
   }
 
   async function fetchQuotaSummary() {
-    const mode = (await readSettings()).deliveryMode;
+    const mode = effectiveDeliveryModeFor((await readSettings()).deliveryMode);
     if (!channelAccessToken && lineClient === null) {
       return { configured: false, mode, type: 'unknown', limit: null, used: null, usagePercent: null, alertLevel: 'none' };
     }
@@ -1339,6 +1348,9 @@ function createLineNotificationService({
       settings: {
         enabled: settings.enabled !== false,
         deliveryMode: settings.deliveryMode,
+        effectiveDeliveryMode: effectiveDeliveryModeFor(settings.deliveryMode),
+        envDeliveryMode,
+        envDryRunLocked,
         reminderLeadMinutes: settings.reminderLeadMinutes,
         enabledEvents: settings.enabledEvents,
         allowlistCount: (settings.allowlistUserIds || []).length,
@@ -1486,6 +1498,7 @@ function createLineNotificationService({
     buildCustomerMessage,
     buildStaffGroupMessage,
     readSettings,
+    effectiveDeliveryModeFor,
     prepareBookingNotifications,
     writeBookingNotifications,
     createLinkHandoffForUser,
@@ -1529,10 +1542,10 @@ function installLineRoutes({
     }
   };
 
-  async function requireBossBody(body) {
+  async function requireBossReq(req) {
     if (!db) throw fail(503, 'DATABASE_UNAVAILABLE', '資料庫尚未連線');
     await db.runTransaction(async tx => {
-      await accountSupportService.authorizeBoss(tx, body || {});
+      await accountSupportService.authorizeBoss(tx, req.body || {}, req);
     });
   }
 
@@ -1553,30 +1566,30 @@ function installLineRoutes({
     }
   });
 
-  app.post('/api/line/binding/status', customerLimiter, wrap(req => lineService.getBindingStatus(req.body || {})));
-  app.post('/api/line/binding/prepare-link', customerLimiter, wrap(req => lineService.prepareAccountLink(req.body || {})));
-  app.post('/api/line/binding/preferences', customerLimiter, wrap(req => lineService.updateBindingPreferences(req.body || {})));
-  app.post('/api/line/binding/unbind', customerLimiter, wrap(req => lineService.unbindCustomer(req.body || {})));
+  app.post('/api/line/binding/status', customerLimiter, wrap(req => lineService.getBindingStatus(req.body || {}, req)));
+  app.post('/api/line/binding/prepare-link', customerLimiter, wrap(req => lineService.prepareAccountLink(req.body || {}, req)));
+  app.post('/api/line/binding/preferences', customerLimiter, wrap(req => lineService.updateBindingPreferences(req.body || {}, req)));
+  app.post('/api/line/binding/unbind', customerLimiter, wrap(req => lineService.unbindCustomer(req.body || {}, req)));
 
   app.post('/api/admin/line/status', adminLimiter, wrap(async req => {
-    await requireBossBody(req.body);
+    await requireBossReq(req);
     return lineService.getAdminStatus();
   }));
   app.post('/api/admin/line/settings', adminLimiter, wrap(async req => {
-    await requireBossBody(req.body);
+    await requireBossReq(req);
     const settings = await lineService.updateAdminSettings(req.body && req.body.settings ? req.body.settings : req.body);
     return { settings };
   }));
   app.post('/api/admin/line/test-send', adminLimiter, wrap(async req => {
-    await requireBossBody(req.body);
+    await requireBossReq(req);
     return lineService.enqueueAdminTestSend(req.body || {});
   }));
   app.post('/api/admin/line/retry-job', adminLimiter, wrap(async req => {
-    await requireBossBody(req.body);
+    await requireBossReq(req);
     return lineService.retryJob(req.body || {});
   }));
   app.post('/api/admin/line/run-worker', adminLimiter, wrap(async req => {
-    await requireBossBody(req.body);
+    await requireBossReq(req);
     const run = await lineService.processDueJobs({ limit: 25 });
     return { claimed: run.claimed, processed: run.processed };
   }));
