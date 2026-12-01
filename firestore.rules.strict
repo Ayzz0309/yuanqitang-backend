@@ -1,18 +1,16 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // 階段 4 收緊規則（須在完成 npm run migrate:auth -- --apply、部署新前端並驗證預約／打單／切單穩定後套用）：
-    // 1. employees 與 customers 全面禁止瀏覽器直接讀寫，改由帶 Bearer Session 的 /api/auth/directory 與 /api/auth/me 依角色提供。
-    // 2. bookings 全面禁止瀏覽器直接寫入（建立、接案、改期、取消、婉拒、打單、加時、切單皆走後端 Admin 交易）。
-    // 3. 全部私密身分集合與 LINE 私有集合全面拒絕瀏覽器讀寫。
+    // 階段 4 最終收緊規則（完成密碼遷移、部署 v2.2.2 新前端並驗證營業穩定後套用）：
+    // 1. bookings、bedLocks、employees、customers 全面禁止瀏覽器直接讀寫。
+    //    客人透過 Bearer Session 呼叫 /api/bookings/mine 讀取本人預約，透過 /api/bookings/availability 取得去識別化可用狀態。
+    //    員工透過 Bearer Session 呼叫 /api/bookings/staff-list 與 /api/auth/directory。
+    // 2. 全部私密身分集合與 LINE 私有集合全面拒絕瀏覽器讀寫。
 
     match /employees/{employeeId} { allow read, write: if false; }
     match /customers/{id} { allow read, write: if false; }
-
-    match /bookings/{id} {
-      allow read: if true;
-      allow create, update, delete: if false;
-    }
+    match /bookings/{id} { allow read, write: if false; }
+    match /bedLocks/{id} { allow read, write: if false; }
 
     match /bookingCorrections/{id} { allow read, write: if false; }
     match /accountCredentials/{id} { allow read, write: if false; }
@@ -36,7 +34,6 @@ service cloud.firestore {
     match /clocks/{id} { allow read, write: if true; }
     match /settings/{id} { allow read, write: if true; }
     match /schedules/{id} { allow read, write: if true; }
-    match /bedLocks/{id} { allow read, write: if true; }
 
     match /{document=**} {
       allow read, write: if false;

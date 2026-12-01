@@ -794,7 +794,287 @@ test('Allowlist mode restricts delivery to test users, boss routes require boss+
   assert.equal(data.quota.alertLevel, 'warning_80');
 });
 
-test('Firestore rules block client access to private auth & LINE collections, and strict rules block direct account/booking writes', () => {
+test('Customer A/B booking isolation, unauthenticated read blocks, and anonymized availability with zero PII', async t => {
+  const f = buildFixture({ deliveryMode: 'dry_run', allowLegacyActorPassword: false });
+  const app = express();
+  app.use(express.json({ verify(req, res, buf) { req.rawBody = Buffer.from(buf); } }));
+  const pass = (req, res, next) => next();
+  installAccountSupportRoutes({ app, service: f.accountSupport, loginLimiter: pass, adminLimiter: pass, recoveryLimiter: pass, registrationLimiter: pass });
+  installBookingWriteRoutes({ app, service: f.bookingWrite, customerLimiter: pass, staffLimiter: pass });
+
+  const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const post = (p, body = {}, token = '') => fetch(url + p, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body)
+  });
+
+  // Unauthenticated reads must ALL be rejected with 401
+  for (const endpoint of ['/api/bookings/mine', '/api/bookings/staff-list', '/api/bookings/availability', '/api/auth/directory', '/api/auth/me']) {
+    const resp = await post(endpoint, { dateKey: '2026-12-08' });
+    assert.equal(resp.status, 401, `unauthenticated ${endpoint} must return 401`);
+  }
+
+  const loginA = await (await post('/api/auth/login', { kind: 'customer', account: '0911111111', password: CUST_A.password })).json();
+  const loginB = await (await post('/api/auth/login', { kind: 'customer', account: '0922222222', password: CUST_B.password })).json();
+  const loginMgr = await (await post('/api/auth/login', { kind: 'employee', account: MANAGER.id, password: MANAGER.password })).json();
+
+  // Customer A & Customer B create bookings with distinct PII & private notes
+  const cA = await post('/api/bookings/create', {
+    booking: { id: 'B_ISO_A', dateKey: '2026-12-08', time: '14:00', bed: 1, therapistId: 'T026', items: [FOOT_ITEM], note: 'A專屬私密備註' }
+  }, loginA.sessionToken);
+  assert.equal(cA.status, 200);
+  const cB = await post('/api/bookings/create', {
+    booking: { id: 'B_ISO_B', dateKey: '2026-12-08', time: '16:00', bed: 2, therapistId: 'T043', items: [BACK_ITEM], note: 'B專屬私密備註' }
+  }, loginB.sessionToken);
+  assert.equal(cB.status, 200);
+
+  // Customer A only sees B_ISO_A; Customer B only sees B_ISO_B
+  const mineA = await (await post('/api/bookings/mine', {}, loginA.sessionToken)).json();
+  const mineB = await (await post('/api/bookings/mine', {}, loginB.sessionToken)).json();
+  assert.deepEqual(mineA.bookings.map(b => b.id), ['B_ISO_A']);
+  assert.deepEqual(mineB.bookings.map(b => b.id), ['B_ISO_B']);
+  assert.ok(!JSON.stringify(mineA).includes('陳小華'));
+  assert.ok(!JSON.stringify(mineA).includes('B專屬私密備註'));
+  assert.ok(!JSON.stringify(mineB).includes('王小明'));
+  assert.ok(!JSON.stringify(mineB).includes('A專屬私密備註'));
+
+  // Cross-role isolation: customer cannot read staff-list, employee cannot read customer mine
+  assert.equal((await post('/api/bookings/staff-list', {}, loginA.sessionToken)).status, 403);
+  assert.equal((await post('/api/bookings/mine', {}, loginMgr.sessionToken)).status, 403);
+
+  // Staff list returns both store bookings for authenticated employee
+  const staffList = await (await post('/api/bookings/staff-list', {}, loginMgr.sessionToken)).json();
+  assert.equal(staffList.bookings.length, 2);
+
+  // Availability returns bed & staff occupancy WITHOUT any customer PII
+  const availResp = await post('/api/bookings/availability', { dateKey: '2026-12-08' }, loginA.sessionToken);
+  assert.equal(availResp.status, 200);
+  const availText = await availResp.text();
+  for (const forbidden of ['王小明', '陳小華', '0911111111', '0922222222', 'B_ISO_A', 'B_ISO_B', 'A專屬私密備註', 'B專屬私密備註', 'CA', 'CB', '腳底按摩']) {
+    assert.ok(!availText.includes(forbidden), `availability must not leak ${forbidden}`);
+  }
+  const avail = JSON.parse(availText);
+  assert.equal(avail.dateKey, '2026-12-08');
+  assert.equal(avail.bedSlots.length, 2);
+  assert.ok(avail.bedSlots.some(s => s.bed === 1 && s.startMins === 840 && s.endMins === 910));
+  assert.ok(avail.staffSlots.some(s => s.therapistId === 'T026'));
+  assert.ok(avail.staffSlots.some(s => s.therapistId === 'T043'));
+});
+
+test('Legacy no-password customer cannot be claimed by phone alone; boss verification supports direct claim and history merge', async t => {
+  const f = buildFixture({
+    deliveryMode: 'dry_run',
+    allowLegacyActorPassword: false,
+    seed: {
+      'customers/C_WALKIN_OLD': {
+        id: 'C_WALKIN_OLD',
+        name: '現場舊客阿明',
+        phone: '0955123456',
+        accountType: 'manual',
+        isMember: true,
+        bookCount: 4,
+        coupons: [{ id: 'CP_OLD', code: 'VIP10', status: 'available' }]
+      },
+      'customers/C_WALKIN_MERGE': {
+        id: 'C_WALKIN_MERGE',
+        name: '舊會員老王',
+        phone: '0966123456',
+        accountType: 'manual',
+        isMember: false,
+        bookCount: 2,
+        coupons: []
+      },
+      'bookings/B_OLD_1': {
+        id: 'B_OLD_1',
+        custId: 'C_WALKIN_OLD',
+        name: '現場舊客阿明',
+        phone: '0955123456',
+        status: 'done',
+        dateKey: '2026-11-01',
+        time: '14:00',
+        svc: FOOT_ITEM.name,
+        price: 900,
+        finalPrice: 900
+      },
+      'bookings/B_OLD_MERGE': {
+        id: 'B_OLD_MERGE',
+        custId: 'C_WALKIN_MERGE',
+        name: '舊會員老王',
+        phone: '0966123456',
+        status: 'done',
+        dateKey: '2026-11-05',
+        time: '15:00',
+        svc: BACK_ITEM.name,
+        price: 800,
+        finalPrice: 800
+      }
+    }
+  });
+
+  const app = express();
+  app.use(express.json());
+  const pass = (req, res, next) => next();
+  installAccountSupportRoutes({ app, service: f.accountSupport, loginLimiter: pass, adminLimiter: pass, recoveryLimiter: pass, registrationLimiter: pass });
+  const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const post = (p, body = {}, token = '') => fetch(url + p, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body)
+  });
+
+  // 1. Self-registration with phone matching legacy no-password record MUST be blocked (no takeover)
+  const hijackAttempt = await post('/api/register/customer', {
+    name: '冒名註冊者',
+    phone: '0955-123-456',
+    password: 'attacker-password'
+  });
+  assert.equal(hijackAttempt.status, 409);
+  const hijackBody = await hijackAttempt.json();
+  assert.equal(hijackBody.code, 'LEGACY_ACCOUNT_REQUIRES_BOSS_LINK');
+  assert.equal(f.db.records.get('customers/C_WALKIN_OLD').name, '現場舊客阿明');
+  assert.equal(f.db.records.has('accountCredentials/customer_C_WALKIN_OLD'), false);
+
+  // 2. Brand-new phone self-registration still succeeds cleanly
+  const freshReg = await post('/api/register/customer', {
+    name: '全新會員',
+    phone: '0977888999',
+    password: 'fresh-member-pw'
+  });
+  assert.equal(freshReg.status, 201);
+  const freshData = await freshReg.json();
+  assert.ok(freshData.sessionToken);
+  assert.equal(freshData.account.phone, '0977888999');
+
+  const loginBoss = await (await post('/api/auth/login', { kind: 'employee', account: BOSS.id, password: BOSS.password })).json();
+  const loginMgr = await (await post('/api/auth/login', { kind: 'employee', account: MANAGER.id, password: MANAGER.password })).json();
+
+  // 3. Non-boss or wrong recovery code cannot claim legacy customer
+  const deniedMgr = await post('/api/admin/claim-legacy-customer', {
+    legacyCustomerId: 'C_WALKIN_OLD',
+    password: 'verified-password',
+    passwordConfirm: 'verified-password',
+    recoveryCode: TEST_ADMIN_CODE
+  }, loginMgr.sessionToken);
+  assert.equal(deniedMgr.status, 403);
+
+  // 4. Boss-verified claim activates C_WALKIN_OLD preserving coupons and bookings
+  const claimed = await post('/api/admin/claim-legacy-customer', {
+    legacyCustomerId: 'C_WALKIN_OLD',
+    password: 'verified-password',
+    passwordConfirm: 'verified-password',
+    recoveryCode: TEST_ADMIN_CODE
+  }, loginBoss.sessionToken);
+  assert.equal(claimed.status, 200);
+  assert.equal(f.db.records.get('customers/C_WALKIN_OLD').coupons.length, 1);
+  assert.equal(f.db.records.get('customers/C_WALKIN_OLD').hasLoginAccount, true);
+  assert.equal('pw' in f.db.records.get('customers/C_WALKIN_OLD'), false);
+  const loginClaimed = await post('/api/auth/login', { kind: 'customer', account: '0955123456', password: 'verified-password' });
+  assert.equal(loginClaimed.status, 200);
+
+  // 5. Boss-verified linkCustomerHistory merges legacy no-password record (C_WALKIN_MERGE) into existing login account (C_LEGACY)
+  const merged = await post('/api/admin/link-customer-history', {
+    targetCustomerId: 'C_LEGACY',
+    legacyCustomerId: 'C_WALKIN_MERGE',
+    bookingIds: ['B_OLD_MERGE'],
+    recoveryCode: TEST_ADMIN_CODE
+  }, loginBoss.sessionToken);
+  assert.equal(merged.status, 200);
+  const mergedBody = await merged.json();
+  assert.equal(mergedBody.mergedLegacyCustomerId, 'C_WALKIN_MERGE');
+  assert.equal(mergedBody.linkedPhone, '0966123456');
+  assert.equal(f.db.records.has('customers/C_WALKIN_MERGE'), false, 'merged legacy shell removed');
+  assert.equal(f.db.records.get('customers/C_LEGACY').phone, '0966123456');
+  assert.equal(f.db.records.get('bookings/B_OLD_MERGE').custId, 'C_LEGACY');
+});
+
+test('Staff scheduling conflicts, overnight availability, and in-store punch-in/add-time/checkout regression', async () => {
+  const f = buildFixture({
+    deliveryMode: 'dry_run',
+    allowLegacyActorPassword: false,
+    seed: {
+      'customers/CA': {
+        id: 'CA',
+        name: '王小明',
+        phone: '0911111111',
+        pw: CUST_A.password,
+        isMember: true,
+        coupons: [{ id: 'CP_TEST', code: 'YUANQI100', name: '折抵100', type: 'fixed', value: 100, minSpend: 100, status: 'available', used: false }]
+      }
+    }
+  });
+  const loginA = await f.accountSupport.login({ kind: 'customer', account: '0911111111', password: CUST_A.password });
+  const loginB = await f.accountSupport.login({ kind: 'customer', account: '0922222222', password: CUST_B.password });
+  const loginMgr = await f.accountSupport.login({ kind: 'employee', account: MANAGER.id, password: MANAGER.password });
+  const loginStaff = await f.accountSupport.login({ kind: 'employee', account: STAFF.id, password: STAFF.password });
+  const reqOf = token => ({ headers: { authorization: `Bearer ${token}` } });
+
+  // Customer A books T043 on bed 1 at 10:00 with coupon
+  await f.bookingWrite.createCustomerBooking({
+    booking: { id: 'B_SCHED_1', dateKey: '2026-12-08', time: '10:00', bed: 1, therapistId: 'T043', couponId: 'CP_TEST', items: [FOOT_ITEM] }
+  }, reqOf(loginA.sessionToken));
+  assert.equal(f.db.records.get('customers/CA').coupons[0].status, 'reserved');
+
+  // Customer B cannot book same therapist T043 on bed 2 at overlapping 10:30
+  await assert.rejects(
+    f.bookingWrite.createCustomerBooking({
+      booking: { id: 'B_SCHED_CONFLICT', dateKey: '2026-12-08', time: '10:30', bed: 2, therapistId: 'T043', items: [FOOT_ITEM] }
+    }, reqOf(loginB.sessionToken)),
+    err => err.code === 'therapist-conflict'
+  );
+
+  // Customer B CAN book consecutive 11:00 with T043 on bed 2
+  await f.bookingWrite.createCustomerBooking({
+    booking: { id: 'B_SCHED_2', dateKey: '2026-12-08', time: '11:00', bed: 2, therapistId: 'T043', items: [FOOT_ITEM] }
+  }, reqOf(loginB.sessionToken));
+
+  // Accept both for T043 (assigned to staff26)
+  await f.bookingWrite.acceptBooking({ bookingId: 'B_SCHED_1', therapistId: 'T043' }, reqOf(loginMgr.sessionToken));
+  await f.bookingWrite.acceptBooking({ bookingId: 'B_SCHED_2', therapistId: 'T043' }, reqOf(loginMgr.sessionToken));
+
+  // Staff26 punches in B_SCHED_1 at 10:00 Taipei
+  f.setNow(Date.parse('2026-12-08T02:00:00Z'));
+  const started1 = await f.bookingWrite.startBooking({ bookingId: 'B_SCHED_1' }, reqOf(loginStaff.sessionToken));
+  assert.equal(started1.booking.startTime, '10:00');
+
+  // Concurrent second start for same therapist must be rejected until first checks out
+  await assert.rejects(
+    f.bookingWrite.startBooking({ bookingId: 'B_SCHED_2' }, reqOf(loginStaff.sessionToken)),
+    err => err.code === 'therapist-conflict'
+  );
+
+  // Add time rejected if it overlaps B_SCHED_2 (10:00 + 60 + 15 = 11:15 > 11:00)
+  await assert.rejects(
+    f.bookingWrite.addTimeBooking({ bookingId: 'B_SCHED_1', mins: 15 }, reqOf(loginStaff.sessionToken)),
+    err => err.code === 'therapist-conflict'
+  );
+
+  // Checkout B_SCHED_1 consumes coupon and frees T043 for B_SCHED_2
+  f.setNow(Date.parse('2026-12-08T03:00:00Z'));
+  const finished1 = await f.bookingWrite.finishBooking({ bookingId: 'B_SCHED_1' }, reqOf(loginStaff.sessionToken));
+  assert.equal(finished1.booking.status, 'done');
+  assert.equal(finished1.booking.finalPrice, 800);
+  assert.equal(f.db.records.get('customers/CA').coupons[0].status, 'used');
+
+  // Now staff26 can punch in B_SCHED_2
+  const started2 = await f.bookingWrite.startBooking({ bookingId: 'B_SCHED_2' }, reqOf(loginStaff.sessionToken));
+  assert.equal(started2.booking.startTime, '11:00');
+
+  // Overnight spillover: active service started 23:30 on 2026-12-08 appears in 2026-12-09 availability staffSlots
+  f.db.records.set('bookings/B_NIGHT', {
+    id: 'B_NIGHT', status: 'accepted', dateKey: '2026-12-08', time: '23:30',
+    startTime: '23:30', startTimestamp: Date.parse('2026-12-08T23:30:00+08:00'),
+    durationMinutes: 60, therapistId: 'T026', bed: 3
+  });
+  const nextDayAvail = await f.bookingWrite.getAvailability({ dateKey: '2026-12-09' }, reqOf(loginA.sessionToken));
+  assert.ok(nextDayAvail.staffSlots.some(s => s.therapistId === 'T026'), 'overnight service blocks next day early slot');
+});
+
+test('Firestore rules block client access to private auth, LINE, and final bookings/bedLocks/accounts; index.html removes store-wide bookings read/listen', () => {
   const privateCols = [
     'accountCredentials', 'authSessions',
     'lineBindings', 'lineUserIndex', 'lineLinkSessions',
@@ -810,5 +1090,10 @@ test('Firestore rules block client access to private auth & LINE collections, an
   const strictContent = fs.readFileSync(path.join(__dirname, '..', 'firestore.rules.strict'), 'utf8');
   assert.match(strictContent, /match\s+\/employees\/\{employeeId\}\s*\{\s*allow\s+read,\s*write:\s*if\s+false;\s*\}/);
   assert.match(strictContent, /match\s+\/customers\/\{id\}\s*\{\s*allow\s+read,\s*write:\s*if\s+false;\s*\}/);
-  assert.match(strictContent, /match\s+\/bookings\/\{id\}\s*\{[\s\S]*?allow\s+create,\s*update,\s*delete:\s*if\s+false;/);
+  assert.match(strictContent, /match\s+\/bookings\/\{id\}\s*\{\s*allow\s+read,\s*write:\s*if\s+false;\s*\}/);
+  assert.match(strictContent, /match\s+\/bedLocks\/\{id\}\s*\{\s*allow\s+read,\s*write:\s*if\s+false;\s*\}/);
+
+  const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  assert.equal(indexHtml.includes("fbGetAll('bookings')"), false, 'index.html must not call fbGetAll(bookings)');
+  assert.equal(indexHtml.includes("fbListen('bookings'"), false, 'index.html must not call fbListen(bookings)');
 });

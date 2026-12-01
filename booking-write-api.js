@@ -894,6 +894,104 @@ function createBookingWriteService({ db, lineService = null, authService = null,
     });
   }
 
+  // Authenticated read: customer ONLY receives their own bookings.
+  async function listCustomerBookings(body = {}, req = null) {
+    requireDb();
+    const actor = await auth.authenticateAnySession(req, body);
+    if (actor.kind !== 'customer') {
+      throw fail(403, 'CUSTOMER_ONLY', '此查詢僅限客人帳號使用');
+    }
+    const snap = await db.collection('bookings').where('custId', '==', actor.id).get();
+    const bookings = (snap.docs || [])
+      .map(doc => ({ ...doc.data(), id: doc.id }))
+      .filter(row => row.custId === actor.id)
+      .sort((a, b) => String(b.id || '').localeCompare(String(a.id || '')));
+    return { bookings };
+  }
+
+  // Authenticated read: employees receive store bookings for operational tabs.
+  async function listStaffBookings(body = {}, req = null) {
+    requireDb();
+    const actor = await auth.authenticateAnySession(req, body);
+    if (actor.kind !== 'employee') {
+      throw fail(403, 'EMPLOYEE_ONLY', '此查詢僅限員工帳號使用');
+    }
+    const snap = await db.collection('bookings').get();
+    const bookings = (snap.docs || [])
+      .map(doc => ({ ...doc.data(), id: doc.id }))
+      .sort((a, b) => String(b.id || '').localeCompare(String(a.id || '')));
+    return { bookings };
+  }
+
+  // Authenticated anonymized availability for time/bed/therapist selection: ZERO customer PII.
+  async function getAvailability(body = {}, req = null) {
+    requireDb();
+    await auth.authenticateAnySession(req, body);
+    const dateKey = String(body.dateKey || '').trim();
+    if (!validDateKey(dateKey)) {
+      throw fail(400, 'DATE_KEY_INVALID', '請提供正確的查詢日期（YYYY-MM-DD）');
+    }
+    const dayStartMs = Date.parse(`${dateKey}T00:00:00+08:00`);
+    const dayEndMs = dayStartMs + 24 * 60 * 60 * 1000;
+    const knownTherapistIds = new Set(staffSchedule.roster.map(t => t.id));
+
+    const [cfgSnap, daySnap, newSnap, acceptedSnap, empSnap] = await Promise.all([
+      db.collection('settings').doc('appConfig').get(),
+      db.collection('bookings').where('dateKey', '==', dateKey).get(),
+      db.collection('bookings').where('status', '==', 'new').get(),
+      db.collection('bookings').where('status', '==', 'accepted').get(),
+      db.collection('employees').get()
+    ]);
+
+    const configuredBuffer = cfgSnap.exists ? Number(cfgSnap.data().bedBuffer) : NaN;
+    const bedBuffer = Number.isFinite(configuredBuffer) ? Math.max(0, Math.min(120, configuredBuffer)) : 10;
+
+    const employeeMap = new Map((empSnap.docs || []).map(doc => [doc.id, doc.data() || {}]));
+    const bedSlots = [];
+    for (const doc of (daySnap.docs || [])) {
+      const b = doc.data() || {};
+      if (!b || b.status === 'declined' || !b.bed) continue;
+      const bed = Number(b.bed);
+      if (!Number.isInteger(bed) || bed < 1) continue;
+      let startMins = b.startTime && Number(b.startTimestamp) > 0
+        ? (() => { const d = new Date(Number(b.startTimestamp) + TAIPEI_OFFSET_MS); return d.getUTCHours() * 60 + d.getUTCMinutes(); })()
+        : timeToMinutes(b.startTime || b.time);
+      if (!Number.isFinite(startMins)) continue;
+      let endMins;
+      if (b.endTime) {
+        endMins = Number(b.endTimestamp) > 0
+          ? (() => { const d = new Date(Number(b.endTimestamp) + TAIPEI_OFFSET_MS); return d.getUTCHours() * 60 + d.getUTCMinutes(); })()
+          : timeToMinutes(b.endTime);
+        if (Number.isFinite(endMins) && endMins < startMins) endMins += 1440;
+        endMins = Number.isFinite(endMins) ? endMins + bedBuffer : startMins + C.bookingMinutes(b) + Number(b.extraMins || 0) + bedBuffer;
+      } else {
+        endMins = startMins + C.bookingMinutes(b) + Number(b.extraMins || 0) + bedBuffer;
+      }
+      bedSlots.push({ bed, startMins, endMins });
+    }
+
+    const staffSlots = [];
+    const openDocs = [...(newSnap.docs || []), ...(acceptedSnap.docs || [])];
+    const seenOpenIds = new Set();
+    for (const doc of openDocs) {
+      if (seenOpenIds.has(doc.id)) continue;
+      seenOpenIds.add(doc.id);
+      const b = doc.data() || {};
+      const win = staffSchedule.windowFor(b);
+      if (!win || win.end <= dayStartMs || win.start >= dayEndMs) continue;
+      let primary = b.therapistId && b.therapistId !== 'none' ? b.therapistId : null;
+      if (!primary && b.acceptedBy) {
+        primary = employeeTherapistId(employeeMap.get(b.acceptedBy));
+      }
+      const staffIds = [primary, b.supportId].filter(id => id && knownTherapistIds.has(id));
+      for (const therapistId of [...new Set(staffIds)]) {
+        staffSlots.push({ therapistId, startMs: win.start, endMs: win.end });
+      }
+    }
+
+    return { dateKey, bedBuffer, bedSlots, staffSlots };
+  }
+
   return {
     createCustomerBooking,
     createManualBooking,
@@ -903,7 +1001,10 @@ function createBookingWriteService({ db, lineService = null, authService = null,
     cancelBooking: (body, req) => cancelOrDeclineBooking(body, 'cancel', req),
     startBooking,
     addTimeBooking,
-    finishBooking
+    finishBooking,
+    listCustomerBookings,
+    listStaffBookings,
+    getAvailability
   };
 }
 
@@ -922,6 +1023,9 @@ function installBookingWriteRoutes({ app, service, customerLimiter, staffLimiter
     }
   };
 
+  app.post('/api/bookings/mine', customerLimiter, wrap(service.listCustomerBookings));
+  app.post('/api/bookings/staff-list', staffLimiter, wrap(service.listStaffBookings));
+  app.post('/api/bookings/availability', customerLimiter, wrap(service.getAvailability));
   app.post('/api/bookings/create', customerLimiter, wrap(service.createCustomerBooking));
   app.post('/api/bookings/manual', staffLimiter, wrap(service.createManualBooking));
   app.post('/api/bookings/accept', staffLimiter, wrap(service.acceptBooking));

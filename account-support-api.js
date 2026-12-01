@@ -13,9 +13,17 @@ function equal(left, right) {
 function accountId(value) {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value) ? value : '';
 }
+function cleanText(value, maxLength = 80) {
+  return String(value == null ? '' : value).replace(/[<>\u0000-\u001f\u007f]/g, '').trim().slice(0, maxLength);
+}
 function phoneKey(value) {
-  const digits = String(value || '').normalize('NFKC').replace(/\D/g, '');
-  return digits.startsWith('8869') ? '0' + digits.slice(3) : digits;
+  let digits = String(value || '').normalize('NFKC').replace(/\D/g, '');
+  if (digits.startsWith('8869') && digits.length === 12) digits = '0' + digits.slice(3);
+  if (digits.startsWith('9') && digits.length === 9) digits = '0' + digits;
+  return digits;
+}
+function phoneBindingDocId(phone) {
+  return crypto.createHash('sha256').update(`phone|${phone}`, 'utf8').digest('hex').slice(0, 48);
 }
 function publicAccount(snapshot) {
   const data = snapshot.data() || {}, keys = [
@@ -135,6 +143,342 @@ function createAccountSupportService({ db, managementCode, authService = null, c
     };
   }
 
+  // Self-registration: strictly forbids claiming/taking over an existing legacy no-password record by phone alone.
+  async function registerCustomer(body = {}) {
+    ready();
+    const name = cleanText(body.name, 80);
+    const phone = phoneKey(body.phone);
+    const lineId = cleanText(body.lineId || '', 80);
+    const password = String(body.password || '');
+    if (!name || !/^09\d{8}$/.test(phone)) {
+      throw fail(400, 'REGISTER_INPUT_INVALID', '請填寫姓名與正確的 09 開頭 10 碼手機號碼');
+    }
+    if (password.length < 6 || password.length > 128) {
+      throw fail(400, 'PASSWORD_INVALID', '密碼長度需為 6 至 128 位');
+    }
+    const bindingRef = db.collection('phoneBindings').doc(phoneBindingDocId(phone));
+    const result = await db.runTransaction(async tx => {
+      const allCustomers = await tx.get(db.collection('customers'));
+      const bindingSnap = await tx.get(bindingRef);
+      const matched = (allCustomers.docs || []).filter(doc => phoneKey(doc.data() && doc.data().phone) === phone);
+      if (matched.length > 0) {
+        for (const doc of matched) {
+          const hasCred = await auth.hasStoredLoginCredential(tx, 'customer', doc.id, doc.data());
+          if (hasCred) {
+            throw fail(409, 'PHONE_ALREADY_REGISTERED', '此手機號碼已註冊，請直接登入；忘記密碼請聯絡店家');
+          }
+        }
+        // Existing customer record with same phone but NO login password: NEVER auto-claim by phone!
+        throw fail(
+          409,
+          'LEGACY_ACCOUNT_REQUIRES_BOSS_LINK',
+          '此手機號碼已有店內舊客紀錄，為保護個人資料與消費紀錄，禁止僅憑手機號碼直接認領。請聯絡店家（0987-450-468）核對身分後，由店長協助連結或開通帳號。'
+        );
+      }
+      if (bindingSnap.exists) {
+        const boundId = accountId(bindingSnap.data() && bindingSnap.data().customerId);
+        if (boundId && (allCustomers.docs || []).some(d => d.id === boundId)) {
+          throw fail(409, 'PHONE_ALREADY_BOUND', '此手機號碼已綁定其他會員，請聯絡店家協助確認');
+        }
+      }
+
+      const id = `C${clock().toString(36).toUpperCase()}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      const nowIso = new Date(clock()).toISOString();
+      const customerDoc = {
+        id,
+        name,
+        phone,
+        lineId,
+        coupons: [],
+        createdAt: nowIso,
+        registeredAt: nowIso,
+        accountType: 'registered',
+        hasLoginAccount: true,
+        passwordRevision: 0,
+        authMigratedAt: nowIso,
+        isMember: true,
+        memberSince: nowIso,
+        phoneVerified: false,
+        _updated: nowIso
+      };
+      tx.set(db.collection('customers').doc(id), customerDoc);
+      auth.writeAccountCredential(tx, { kind: 'customer', accountId: id, password, passwordRevision: 0, nowIso });
+      tx.set(bindingRef, {
+        customerId: id,
+        phoneHash: bindingRef.id,
+        boundAt: nowIso,
+        source: 'customer_registration'
+      }, { merge: true });
+      return { account: publicAccount({ id, data: () => customerDoc }), isNewMembership: true };
+    });
+
+    const session = await auth.issueSession({
+      kind: 'customer',
+      accountId: result.account.id,
+      role: 'customer',
+      passwordRevision: 0
+    });
+    return {
+      account: result.account,
+      isNewMembership: result.isNewMembership,
+      sessionToken: session.sessionToken,
+      sessionExpiresAt: session.sessionExpiresAt
+    };
+  }
+
+  // Boss-verified activation for a legacy no-password customer record after verifying identity in person.
+  async function claimLegacyCustomer(body = {}, req = null) {
+    ready();
+    const legacyCustomerId = accountId(body.legacyCustomerId);
+    const password = body.password;
+    if (!legacyCustomerId) throw fail(400, 'LEGACY_CUSTOMER_REQUIRED', '請指定要開通的舊客資料');
+    if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
+      throw fail(400, 'PASSWORD_INVALID', '新密碼長度需為 6–128 位');
+    }
+    if (password !== body.passwordConfirm) {
+      throw fail(400, 'PASSWORD_MISMATCH', '兩次新密碼不一致');
+    }
+    return db.runTransaction(async tx => {
+      const boss = await bossIn(tx, body, req);
+      const allCustomers = await tx.get(db.collection('customers'));
+      const legacySnap = (allCustomers.docs || []).find(doc => doc.id === legacyCustomerId);
+      if (!legacySnap) throw fail(404, 'ACCOUNT_NOT_FOUND', '找不到此舊客資料');
+      const current = legacySnap.data() || {};
+      const hasCred = await auth.hasStoredLoginCredential(tx, 'customer', legacyCustomerId, current);
+      if (hasCred) {
+        throw fail(409, 'ALREADY_HAS_LOGIN_ACCOUNT', '此帳號已設定登入密碼，請改用「重設密碼」功能');
+      }
+
+      const requestedPhone = body.phone !== undefined && String(body.phone).trim() !== '' ? phoneKey(body.phone) : phoneKey(current.phone);
+      if (!/^09\d{8}$/.test(requestedPhone)) {
+        throw fail(400, 'PHONE_INVALID', '開通登入帳號需有正確的 09 開頭 10 碼手機號碼');
+      }
+      const conflict = (allCustomers.docs || []).find(doc => doc.id !== legacyCustomerId && phoneKey(doc.data() && doc.data().phone) === requestedPhone);
+      if (conflict) {
+        throw fail(409, 'PHONE_DUPLICATED', `手機 ${requestedPhone} 已綁定其他會員「${cleanText((conflict.data() && conflict.data().name) || conflict.id, 80)}」，請先核對再連結`);
+      }
+
+      const bindingRef = db.collection('phoneBindings').doc(phoneBindingDocId(requestedPhone));
+      const bindingSnap = await tx.get(bindingRef);
+      if (bindingSnap.exists) {
+        const boundId = accountId(bindingSnap.data() && bindingSnap.data().customerId);
+        if (boundId && boundId !== legacyCustomerId && (allCustomers.docs || []).some(d => d.id === boundId)) {
+          throw fail(409, 'PHONE_ALREADY_BOUND', '此手機號碼已綁定其他會員');
+        }
+      }
+
+      const nowIso = new Date(clock()).toISOString();
+      const revision = (Number(current.passwordRevision) || 0) + 1;
+      const updated = {
+        ...current,
+        id: legacyCustomerId,
+        name: cleanText(body.name || current.name || legacyCustomerId, 80),
+        phone: requestedPhone,
+        accountType: 'registered',
+        hasLoginAccount: true,
+        isMember: true,
+        memberSince: current.memberSince || current.createdAt || nowIso,
+        passwordRevision: revision,
+        authMigratedAt: nowIso,
+        claimedByBossAt: nowIso,
+        claimedByBossId: boss.id,
+        _updated: nowIso
+      };
+      delete updated.pw;
+
+      tx.set(db.collection('customers').doc(legacyCustomerId), updated);
+      auth.writeAccountCredential(tx, { kind: 'customer', accountId: legacyCustomerId, password, passwordRevision: revision, nowIso });
+      tx.set(bindingRef, {
+        customerId: legacyCustomerId,
+        phoneHash: bindingRef.id,
+        boundAt: nowIso,
+        source: 'boss_legacy_claim'
+      }, { merge: true });
+      tx.set(db.collection('accountResets').doc(crypto.randomUUID()), {
+        kind: 'legacy_customer_claim',
+        targetId: legacyCustomerId,
+        byId: boss.id,
+        at: nowIso,
+        revision
+      });
+      return {
+        customerId: legacyCustomerId,
+        account: publicAccount({ id: legacyCustomerId, data: () => updated }),
+        passwordRevision: revision
+      };
+    });
+  }
+
+  // Boss-verified link of historical bookings (and optional legacy no-password customer record) into an existing login account.
+  async function linkCustomerHistory(body = {}, req = null) {
+    ready();
+    const targetCustomerId = accountId(body.targetCustomerId);
+    const legacyCustomerId = accountId(body.legacyCustomerId || '');
+    const bookingIds = [...new Set((Array.isArray(body.bookingIds) ? body.bookingIds : [])
+      .map(value => accountId(value))
+      .filter(Boolean))].slice(0, 100);
+    if (!targetCustomerId) throw fail(400, 'TARGET_REQUIRED', '請選擇要連結的會員帳號');
+    if (!bookingIds.length && !legacyCustomerId) throw fail(400, 'HISTORY_REQUIRED', '找不到要連結的歷史紀錄或舊客資料');
+    if (Array.isArray(body.bookingIds) && body.bookingIds.length > 100) {
+      throw fail(400, 'TOO_MANY_BOOKINGS', '單次最多可連結 100 筆歷史紀錄');
+    }
+    if (legacyCustomerId && legacyCustomerId === targetCustomerId) {
+      throw fail(400, 'SAME_CUSTOMER', '來源舊客與目標會員帳號不可相同');
+    }
+
+    return db.runTransaction(async tx => {
+      const boss = await bossIn(tx, body, req);
+      const customerList = await tx.get(db.collection('customers'));
+      const targetSnapshot = (customerList.docs || []).find(snapshot => snapshot.id === targetCustomerId);
+      if (!targetSnapshot) {
+        throw fail(404, 'TARGET_CUSTOMER_NOT_FOUND', '找不到選擇的會員帳號，可能已被刪除');
+      }
+      const target = targetSnapshot.data() || {};
+      const targetHasCred = await auth.hasStoredLoginCredential(tx, 'customer', targetCustomerId, target);
+      if (!targetHasCred) {
+        throw fail(409, 'TARGET_NOT_LOGIN_ACCOUNT', '只能連結到已有密碼、可登入的會員帳號');
+      }
+
+      let legacySnapshot = null;
+      let legacyData = null;
+      let legacyExtraBookingSnaps = [];
+      if (legacyCustomerId) {
+        legacySnapshot = (customerList.docs || []).find(snapshot => snapshot.id === legacyCustomerId);
+        if (!legacySnapshot) {
+          throw fail(404, 'LEGACY_CUSTOMER_NOT_FOUND', '找不到要連結的舊客資料，可能已處理');
+        }
+        legacyData = legacySnapshot.data() || {};
+        const legacyHasCred = await auth.hasStoredLoginCredential(tx, 'customer', legacyCustomerId, legacyData);
+        if (legacyHasCred) {
+          throw fail(409, 'LEGACY_ALREADY_REGISTERED', '來源帳號已有登入密碼，不能直接合併，請由店長人工核對');
+        }
+        const byLegacy = await tx.get(db.collection('bookings').where('custId', '==', legacyCustomerId));
+        legacyExtraBookingSnaps = byLegacy.docs || [];
+      }
+
+      const bookingMap = new Map();
+      for (const bookingId of bookingIds) {
+        const snap = await tx.get(db.collection('bookings').doc(bookingId));
+        if (!snap.exists) {
+          throw fail(409, 'HISTORY_BOOKING_NOT_FOUND', '部分歷史紀錄已變更，請重新整理畫面後再連結');
+        }
+        bookingMap.set(snap.id, snap);
+      }
+      for (const snap of legacyExtraBookingSnaps) {
+        if (snap.exists && !bookingMap.has(snap.id)) bookingMap.set(snap.id, snap);
+      }
+      const bookingSnapshots = [...bookingMap.values()];
+
+      const phonesFromHistory = bookingSnapshots
+        .map(snapshot => phoneKey(snapshot.data().phone))
+        .filter(phone => /^09\d{8}$/.test(phone));
+      if (legacyData && /^09\d{8}$/.test(phoneKey(legacyData.phone))) {
+        phonesFromHistory.push(phoneKey(legacyData.phone));
+      }
+      const validHistoryPhones = [...new Set(phonesFromHistory)];
+      if (validHistoryPhones.length > 1) {
+        throw fail(409, 'MULTIPLE_HISTORY_PHONES', '這組歷史紀錄含有不同手機號碼，請先修正預約資料再連結');
+      }
+      const historyPhone = validHistoryPhones[0] || '';
+      const targetPhone = phoneKey(target.phone);
+      if (historyPhone && /^09\d{8}$/.test(targetPhone) && targetPhone !== historyPhone) {
+        throw fail(409, 'TARGET_PHONE_MISMATCH', `歷史手機 ${historyPhone} 與選擇帳號的手機 ${targetPhone} 不同，為避免連錯人已停止`);
+      }
+      const linkedPhone = historyPhone || (/^09\d{8}$/.test(targetPhone) ? targetPhone : '');
+
+      if (linkedPhone) {
+        const duplicate = (customerList.docs || []).find(snapshot =>
+          snapshot.id !== targetCustomerId
+          && snapshot.id !== legacyCustomerId
+          && phoneKey(snapshot.data().phone) === linkedPhone
+        );
+        if (duplicate) {
+          const duplicateName = cleanText((duplicate.data() && duplicate.data().name) || duplicate.id, 80);
+          throw fail(409, 'PHONE_DUPLICATED', `手機 ${linkedPhone} 已綁定其他會員「${duplicateName}」，不可重複連結`);
+        }
+      }
+
+      const activeCustomerIds = new Set((customerList.docs || []).map(snapshot => snapshot.id));
+      const conflictingBooking = bookingSnapshots.find(snapshot => {
+        const currentId = accountId(snapshot.data().custId);
+        return currentId && currentId !== 'MANUAL' && currentId !== targetCustomerId && currentId !== legacyCustomerId && activeCustomerIds.has(currentId);
+      });
+      if (conflictingBooking) {
+        throw fail(409, 'BOOKING_ALREADY_LINKED', '其中一筆預約已連結其他存在的會員帳號，未進行覆蓋');
+      }
+
+      let bindingRef = null;
+      let staleBindingReclaimed = false;
+      if (linkedPhone) {
+        bindingRef = db.collection('phoneBindings').doc(phoneBindingDocId(linkedPhone));
+        const bindingSnapshot = await tx.get(bindingRef);
+        if (bindingSnapshot.exists) {
+          const boundCustomerId = accountId(bindingSnapshot.data().customerId);
+          if (boundCustomerId && boundCustomerId !== targetCustomerId && boundCustomerId !== legacyCustomerId && activeCustomerIds.has(boundCustomerId)) {
+            const owner = (customerList.docs || []).find(snapshot => snapshot.id === boundCustomerId);
+            throw fail(409, 'PHONE_ALREADY_BOUND', `手機 ${linkedPhone} 已綁定其他會員「${cleanText((owner && owner.data().name) || boundCustomerId, 80)}」，不可重複連結`);
+          }
+          staleBindingReclaimed = !!(boundCustomerId && boundCustomerId !== targetCustomerId && (!activeCustomerIds.has(boundCustomerId) || boundCustomerId === legacyCustomerId));
+        }
+      }
+
+      const nowIso = new Date(clock()).toISOString();
+      const targetNext = {
+        ...target,
+        id: targetCustomerId,
+        historyLinkedAt: nowIso,
+        historyLinkedBookingCount: (Number(target.historyLinkedBookingCount) || 0) + bookingSnapshots.length,
+        historyLinkedBy: boss.id,
+        _updated: nowIso
+      };
+      if (linkedPhone && !/^09\d{8}$/.test(targetPhone)) {
+        targetNext.phone = linkedPhone;
+        targetNext.phoneVerified = false;
+        targetNext.phoneLinkedByBossAt = nowIso;
+      }
+      tx.set(db.collection('customers').doc(targetCustomerId), targetNext);
+      if (bindingRef) {
+        tx.set(bindingRef, {
+          customerId: targetCustomerId,
+          phoneHash: bindingRef.id,
+          boundAt: nowIso,
+          source: 'boss_history_link'
+        }, { merge: true });
+      }
+      for (const snapshot of bookingSnapshots) {
+        const nextBooking = {
+          ...snapshot.data(),
+          custId: targetCustomerId,
+          customerAccountLinkedAt: nowIso,
+          customerAccountLinkedBy: boss.id,
+          _updated: nowIso
+        };
+        if (linkedPhone) nextBooking.phone = linkedPhone;
+        tx.set(db.collection('bookings').doc(snapshot.id), nextBooking);
+      }
+      if (legacySnapshot) {
+        tx.delete(db.collection('customers').doc(legacyCustomerId));
+      }
+      tx.set(db.collection('accountResets').doc(crypto.randomUUID()), {
+        kind: 'legacy_customer_link',
+        targetId: targetCustomerId,
+        legacyCustomerId: legacyCustomerId || null,
+        linkedBookingCount: bookingSnapshots.length,
+        byId: boss.id,
+        at: nowIso
+      });
+
+      return {
+        targetCustomerId,
+        targetCustomerName: cleanText(target.name || targetCustomerId, 80),
+        mergedLegacyCustomerId: legacyCustomerId || null,
+        linkedPhone,
+        linkedBookingCount: bookingSnapshots.length,
+        staleBindingReclaimed
+      };
+    });
+  }
+
   async function reset(body, req = null) {
     ready();
     const collection = body.kind === 'customer' ? 'customers' : body.kind === 'employee' ? 'employees' : '';
@@ -236,19 +580,35 @@ function createAccountSupportService({ db, managementCode, authService = null, c
     };
   }
 
-  return { login, reset, recoverBoss, me, logout, directory, authorizeBoss: bossIn, authService: auth };
+  return {
+    login,
+    registerCustomer,
+    claimLegacyCustomer,
+    linkCustomerHistory,
+    reset,
+    recoverBoss,
+    me,
+    logout,
+    directory,
+    authorizeBoss: bossIn,
+    authService: auth
+  };
 }
 
-function installAccountSupportRoutes({ app, service, loginLimiter, adminLimiter, recoveryLimiter }) {
-  const route = action => async (req, res) => {
+function installAccountSupportRoutes({ app, service, loginLimiter, adminLimiter, recoveryLimiter, registrationLimiter }) {
+  const regLim = registrationLimiter || loginLimiter;
+  const route = (action, successStatus = 200) => async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    try { res.json({ ok: true, ...await action(req.body || {}, req) }); }
+    try { res.status(successStatus).json({ ok: true, ...await action(req.body || {}, req) }); }
     catch (error) { res.status(error.status || 500).json({ error: error.publicMessage || '帳號服務暫時無法使用，請稍後再試', code: error.status ? (error.code || error.message) : 'ACCOUNT_SERVICE_FAILED' }); }
   };
   app.post('/api/auth/login', loginLimiter, route(service.login));
   app.post('/api/auth/me', loginLimiter, route(service.me));
   app.post('/api/auth/logout', loginLimiter, route(service.logout));
   app.post('/api/auth/directory', loginLimiter, route(service.directory));
+  app.post('/api/register/customer', regLim, route(service.registerCustomer, 201));
+  app.post('/api/admin/claim-legacy-customer', adminLimiter, route(service.claimLegacyCustomer));
+  app.post('/api/admin/link-customer-history', adminLimiter, route(service.linkCustomerHistory));
   app.post('/api/admin/reset-account-password', adminLimiter, route(service.reset));
   app.post('/api/admin/reset-boss-password', recoveryLimiter, route(service.recoverBoss));
 }

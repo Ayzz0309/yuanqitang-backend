@@ -5,6 +5,9 @@ let pendingDeepLinkView = null;
 let customerLineStatusCache = null;
 let bossLineStatusCache = null;
 let bossLineRecoveryCodeCache = '';
+let customerAvailabilityByDate = {};
+const customerAvailabilityInFlight = new Set();
+let authenticatedSyncTimer = null;
 
 (function captureLineUrlParams() {
   if (typeof window === 'undefined' || !window.location) return;
@@ -86,6 +89,152 @@ async function verifyActiveServerSession() {
       logout();
     }
   }
+}
+
+async function fetchCustomerBookings() {
+  const res = await lineApiRequest('/api/bookings/mine', {});
+  return Array.isArray(res && res.bookings) ? res.bookings : [];
+}
+
+async function fetchStaffBookings() {
+  const res = await lineApiRequest('/api/bookings/staff-list', {});
+  return Array.isArray(res && res.bookings) ? res.bookings : [];
+}
+
+async function fetchBookingAvailability(dateKey, options = {}) {
+  if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return null;
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken) return null;
+  const cached = customerAvailabilityByDate[dateKey];
+  if (!options.force && cached && Date.now() - cached.fetchedAt < 30000) {
+    return cached;
+  }
+  const res = await lineApiRequest('/api/bookings/availability', { dateKey });
+  const entry = {
+    dateKey: res.dateKey || dateKey,
+    bedBuffer: Number.isFinite(Number(res.bedBuffer)) ? Number(res.bedBuffer) : 10,
+    bedSlots: Array.isArray(res.bedSlots) ? res.bedSlots : [],
+    staffSlots: Array.isArray(res.staffSlots) ? res.staffSlots : [],
+    fetchedAt: Date.now()
+  };
+  customerAvailabilityByDate[dateKey] = entry;
+  if (typeof bedBuffer !== 'undefined' && typeof normalizeBedBuffer === 'function') {
+    bedBuffer = normalizeBedBuffer(entry.bedBuffer);
+  }
+  return entry;
+}
+
+function invalidateBookingAvailability(dateKey) {
+  if (dateKey) delete customerAvailabilityByDate[dateKey];
+  else customerAvailabilityByDate = {};
+}
+
+function ensureCustomerAvailability(dateKey) {
+  if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return;
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || cur.type !== 'cust') return;
+  const cached = customerAvailabilityByDate[dateKey];
+  if (cached && Date.now() - cached.fetchedAt < 30000) return;
+  if (customerAvailabilityInFlight.has(dateKey)) return;
+  customerAvailabilityInFlight.add(dateKey);
+  fetchBookingAvailability(dateKey, { force: true }).then(() => {
+    if (typeof bookState === 'undefined' || !bookState) return;
+    if (String(bookState.step) === '2' && typeof renderTimes === 'function') renderTimes();
+    if (String(bookState.step) === '2c' && typeof renderBeds === 'function') renderBeds();
+    if (String(bookState.step) === '2b' && typeof renderTherapists === 'function') renderTherapists();
+  }).catch(() => {}).finally(() => {
+    customerAvailabilityInFlight.delete(dateKey);
+  });
+}
+
+function customerAvailabilityBedConflict({ dateKey, bed, start, end }) {
+  if (!dateKey || !bed) return null;
+  const entry = customerAvailabilityByDate[dateKey];
+  if (!entry) {
+    ensureCustomerAvailability(dateKey);
+    return null;
+  }
+  const hit = entry.bedSlots.some(slot => Number(slot.bed) === Number(bed) && start < Number(slot.endMins) && Number(slot.startMins) < end);
+  return hit ? [{ occupied: true }] : [];
+}
+
+function customerAvailabilityBusyStaff(candidate) {
+  if (!candidate || !candidate.therapistId) return false;
+  const dateKey = candidate.dateKey || (typeof BookingCorrection !== 'undefined' ? BookingCorrection.dateKey(candidate) : '');
+  if (!dateKey) return null;
+  const entry = customerAvailabilityByDate[dateKey];
+  if (!entry) {
+    ensureCustomerAvailability(dateKey);
+    return null;
+  }
+  const win = typeof TherapistSchedule !== 'undefined' ? TherapistSchedule.windowFor(candidate) : null;
+  if (!win) return false;
+  return entry.staffSlots.some(slot => slot.therapistId === candidate.therapistId && win.start < Number(slot.endMs) && Number(slot.startMs) < win.end);
+}
+
+async function refreshCustomerBookingsAndRender() {
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || cur.type !== 'cust') return;
+  try {
+    const mine = await fetchCustomerBookings();
+    if (typeof bookings !== 'undefined' && typeof migrateBookingInMemory === 'function') {
+      bookings = mine.map(migrateBookingInMemory).sort((a, b) => String(b.id || '').localeCompare(String(a.id || '')));
+    }
+    if (typeof renderMyBookings === 'function') renderMyBookings();
+  } catch (e) {
+    if (e && e.status === 401 && typeof logout === 'function') {
+      alert(e.message || '登入狀態已失效，請重新登入。');
+      logout();
+    }
+  }
+}
+
+async function pollAuthenticatedDataOnce() {
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken || !cur.user) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  try {
+    if (cur.type === 'emp') {
+      const [bks, dir] = await Promise.all([fetchStaffBookings(), fetchSessionDirectory()]);
+      if (typeof bookings !== 'undefined' && typeof migrateBookingInMemory === 'function') {
+        bookings = bks.map(migrateBookingInMemory).sort((a, b) => String(b.id || '').localeCompare(String(a.id || '')));
+      }
+      if (dir) {
+        if (typeof employees !== 'undefined' && Array.isArray(dir.employees)) {
+          employees = dir.employees.map(e => ({ clockIn: null, clockOut: null, clockLog: [], cases: [], ...e }));
+        }
+        if (typeof customers !== 'undefined' && Array.isArray(dir.customers)) {
+          customers = dir.customers;
+        }
+        if (dir.self && cur.user.id === dir.self.id) cur.user = { ...cur.user, ...dir.self };
+      }
+      if (typeof renderStaffNav === 'function') renderStaffNav();
+      if (typeof staffTab !== 'undefined' && ['pending', 'accepted', 'today', 'timeline', 'stats', 'customers', 'coupons', 'employees', 'liveboard'].includes(staffTab) && typeof renderStaffContent === 'function') {
+        renderStaffContent();
+      }
+    } else if (cur.type === 'cust') {
+      await verifyActiveServerSession();
+      const historyEl = typeof document !== 'undefined' ? document.getElementById('cust-history') : null;
+      if (historyEl && !historyEl.classList.contains('hidden')) {
+        await refreshCustomerBookingsAndRender();
+      }
+    }
+  } catch (e) {
+    if (e && e.status === 401 && typeof logout === 'function') {
+      alert(e.message || '登入狀態已失效，請重新登入。');
+      logout();
+    }
+  }
+}
+
+function stopAuthenticatedSyncLoop() {
+  if (authenticatedSyncTimer) {
+    clearInterval(authenticatedSyncTimer);
+    authenticatedSyncTimer = null;
+  }
+}
+
+function startAuthenticatedSyncLoop() {
+  stopAuthenticatedSyncLoop();
+  if (typeof cur === 'undefined' || !cur || !cur.sessionToken) return;
+  const intervalMs = cur.type === 'emp' ? 15000 : 30000;
+  authenticatedSyncTimer = setInterval(pollAuthenticatedDataOnce, intervalMs);
 }
 
 function lineJobStatusLabel(status) {
@@ -538,4 +687,7 @@ function clearLineUiCaches() {
   customerLineStatusCache = null;
   bossLineStatusCache = null;
   bossLineRecoveryCodeCache = '';
+  customerAvailabilityByDate = {};
+  customerAvailabilityInFlight.clear();
+  stopAuthenticatedSyncLoop();
 }
