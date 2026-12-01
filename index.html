@@ -9,7 +9,7 @@
 <title>元氣堂傳統整復推拿｜線上預約與員工服務</title>
 <meta name="theme-color" content="#493e78">
 <link rel="icon" href="assets/yuanqitang-emblem.jpg">
-<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@300;400;500;700;900&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&amp;family=Noto+Serif+TC:wght@600;700&display=swap" rel="stylesheet">
 <style>
 *{box-sizing:border-box;margin:0;padding:0;}
 :root{
@@ -330,7 +330,7 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
 .modal-close{background:var(--bg);border:none;border-radius:8px;padding:6px 12px;cursor:pointer;font-size:13px;color:var(--text2);}
 .modal-warn{background:#fff8e0;border:1.5px solid var(--gold);border-radius:10px;padding:0.75rem 1rem;font-size:12px;color:#8a5c00;margin-bottom:1rem;}
 </style>
-<link rel="stylesheet" href="assets/wellness.css?v=20261201">
+<link rel="stylesheet" href="assets/wellness.css?v=20261201-r2">
 
   <!-- Firebase SDK -->
   <script src="service-catalog.js?v=2.1.10"></script>
@@ -585,7 +585,7 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
     <div class="sc-lbl">選擇師傅（選填）</div>
     <div id="therapist-list"></div>
     <button class="pbtn" onclick="cGoStep(3)">下一步，確認資料 →</button>
-    <button class="sbtn" onclick="cGoStep(2)">← 返回</button>
+    <button class="sbtn" onclick="cGoStep('2c')">← 返回</button>
   </div>
 
   <div id="cs3" class="sc hidden">
@@ -595,7 +595,7 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
     <div class="fg"><label class="flbl" for="cs3-line">LINE ID</label><input class="finp" id="cs3-line" readonly></div>
     <div class="fg"><label class="flbl" for="cs3-note">備註（選填）</label><input class="finp" id="cs3-note" placeholder=""></div>
     <button class="pbtn" onclick="cGoStep(4)">確認，看預約摘要 →</button>
-    <button class="sbtn" onclick="cGoStep(2)">← 返回</button>
+    <button class="sbtn" onclick="cGoStep('2b')">← 返回</button>
   </div>
 
   <div id="cs4" class="sc hidden">
@@ -1908,7 +1908,7 @@ function renderTimes(){
 function pickT(t){
   bookState.time=t; bookState.bed=null; bookState.therapist='none';
   const bedBtn=document.getElementById('cs2c-btn'); if(bedBtn) bedBtn.disabled=true;
-  if(bookState.date) document.getElementById('cs2-btn').disabled=false;
+  document.getElementById('cs2-btn').disabled=!bookState.date||!t;
   renderTimes();
 }
 
