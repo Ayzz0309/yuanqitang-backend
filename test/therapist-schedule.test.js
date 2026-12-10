@@ -56,8 +56,10 @@ function screen(seed = {}) {
   };
   const ctx = vm.createContext({TherapistSchedule:staff,db:async()=>({}),fs:()=>sdk,bookingDateKey:correction.dateKey,
     bookingInterval:b=>{const s=staff.windowFor(b);return {start:s.start/60000,end:s.end/60000+10};},
-    intervalsOverlap:(a,b,c,d)=>a<d&&c<b,now:()=>'09:00',bookings:[],employees:[],selectedTotalDuration:()=>60});
-  for (const name of ['staffBusy','requestedStaffBusy','prepareEditedBeds','checkStaffTransaction','createBookingAtomic','updateBookingAtomic','acceptBookingAtomic','updateBookingAndCouponAtomic']) {
+    intervalsOverlap:(a,b,c,d)=>a<d&&c<b,now:()=>'09:00',bookings:[],employees:[],selectedTotalDuration:()=>60,
+    therapistClock:Object.fromEntries(staff.roster.map(t=>[t.id,records.get('clocks/'+t.id)])),
+    getScheduleForMonth:(y,m)=>records.get('schedules/month_'+y+'_'+m)||{}});
+  for (const name of ['staffBusy','requestedStaffBusy','anyTherapistWorking','prepareEditedBeds','checkStaffTransaction','createBookingAtomic','updateBookingAtomic','acceptBookingAtomic','updateBookingAndCouponAtomic']) {
     const start = html.search(new RegExp('^(?:async )?function '+name+'\\(', 'm'));
     assert.ok(start>=0,name);
     vm.runInContext(html.slice(start,html.indexOf('\n}',start)+2),ctx);
@@ -117,4 +119,60 @@ test('an overdue active support therapist stays busy until checkout', async () =
   const other = {...second, status:'accepted',therapistId:'T043',supportId:'T031',startTime:'08:00'};
   const {ctx} = screen({'bookings/A':first,'bookings/B':other});
   await assert.rejects(ctx.updateBookingAtomic('A', row => ({...row,startTime:'14:01'})),{code:'therapist-conflict'});
+});
+
+const dateKey = '2026-12-10';
+const walkIn = {...first,dateKey,time:'14:15',durationMinutes:405};
+const request = {...second,dateKey,custId:'customer',time:'16:00',therapistId:null};
+const monthKey = 'schedules/month_2026_12';
+const shifts = {T031:{10:'10-22'},T043:{10:'14-21'}};
+
+test('one remaining therapist booked 14:15–21:00 blocks unassigned requests on every bed', async () => {
+  const clock = {clockDateKey:dateKey,clockOut:'14:00'};
+  const {ctx,records} = screen({[monthKey]:shifts,'clocks/T043':clock,'bookings/A':walkIn});
+  ctx.bookings=[walkIn];
+  for (const time of ['13:20','14:15','16:00','20:50']) assert.equal(ctx.anyTherapistWorking(dateKey,time),false,time);
+  assert.equal(ctx.anyTherapistWorking(dateKey,'13:15'),true);
+  assert.equal(ctx.anyTherapistWorking(dateKey,'21:00'),true);
+  ctx.bookings=[];
+  for (const bed of [2,3]) await assert.rejects(ctx.createBookingAtomic({...request,bed}),{code:'staff-capacity'});
+  assert.equal(records.has('bookings/B'),false);
+  assert.equal(records.has('bedLocks/'+dateKey+'_bed2'),false);
+  await ctx.createBookingAtomic({...request,time:'21:00'});
+});
+
+test('two unassigned requests racing for the last therapist commit once and cancellation releases capacity', async () => {
+  const {ctx,records}=screen({[monthKey]:{T031:{10:'14-21'}}});
+  const results=await Promise.allSettled([ctx.createBookingAtomic(request),ctx.createBookingAtomic({...request,id:'C',bed:3})]);
+  assert.equal(results.filter(r=>r.status==='fulfilled').length,1);
+  assert.equal(results.find(r=>r.status==='rejected').reason.code,'staff-capacity');
+  const saved=results.find(r=>r.status==='fulfilled').value.booking;
+  assert.equal(saved.therapistId,null);
+  await ctx.updateBookingAndCouponAtomic(saved.id,row=>({...row,status:'declined'}),'release');
+  await ctx.createBookingAtomic({...request,id:'D',bed:1});
+  assert.equal(records.get('bookings/D').status,'new');
+});
+
+test('existing unassigned orders stay flexible and each consumes one complete shift', async () => {
+  const legacy={...request,id:'L',time:'14:30',dateKey:undefined,date:'12/10',year:2026};
+  const {ctx}=screen({[monthKey]:shifts,'bookings/L':legacy});
+  await ctx.createBookingAtomic({...request,time:'15:00',bed:3,therapistId:'T031'});
+  await assert.rejects(ctx.createBookingAtomic({...request,id:'C',time:'15:00',bed:1}),{code:'staff-capacity'});
+
+  const split=screen({[monthKey]:{T031:{10:'14-16'},T043:{10:'16-18'}}});
+  await assert.rejects(split.ctx.createBookingAtomic({...request,time:'15:30'}),{code:'staff-capacity'});
+  const none=screen();
+  await assert.rejects(none.ctx.createBookingAtomic(request),{code:'staff-capacity'});
+});
+
+test('a chained unassigned order cannot switch therapists in the middle', async () => {
+  const {ctx}=screen({[monthKey]:shifts,'bookings/L':{...request,id:'L',time:'15:30'},
+    'bookings/F':{...walkIn,id:'F',therapistId:'T043',time:'16:00',durationMinutes:30}});
+  // The named request ends before F begins, but L overlaps both.
+  await assert.rejects(ctx.createBookingAtomic({...request,time:'15:00',bed:3,therapistId:'T031'}),{code:'staff-capacity'});
+});
+
+test('simultaneous named and unassigned requests can share a time with two available therapists', async () => {
+  const {ctx}=screen({[monthKey]:shifts});
+  await Promise.all([ctx.createBookingAtomic(request),ctx.createBookingAtomic({...request,id:'C',bed:3,therapistId:'T031'})]);
 });

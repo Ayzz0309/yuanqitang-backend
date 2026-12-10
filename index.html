@@ -335,7 +335,7 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
   <!-- Firebase SDK -->
   <script src="service-catalog.js?v=2.1.10"></script>
 <script src="booking-correction.js?v=2.1.10"></script>
-<script src="therapist-schedule.js?v=20261128-START"></script>
+<script src="therapist-schedule.js?v=20261210-CAPACITY"></script>
 <script defer src="booking-correction-ui.js?v=2.1.10"></script>
 <script defer src="account-support-ui.js?v=2.1.10"></script>
 <script type="module">
@@ -702,6 +702,8 @@ function fbListen(col, callback){
 function checkStaffTransaction(tx, d, f, current, next){
   const lock = key => f.doc(d, 'bedLocks', key);
   return TherapistSchedule.guard(current, next, {
+    async clock(id){return (await tx.get(f.doc(d,'clocks',id))).data();},
+    async scheduleDoc(key){return (await tx.get(f.doc(d,'schedules',key))).data();},
     async revision(key){const snap = await tx.get(lock(key));return Number(snap.data()?.revision) || 0;},
     async openBookings(){
       const active = f.query(f.collection(d, 'bookings'), f.where('status', 'in', ['new','accepted']));
@@ -1198,6 +1200,8 @@ function startRealtimeSync(){
   fbListen('clocks', function(docs){
     docs.forEach(c=>{ therapistClock[c.id]={clockIn:c.clockIn||null,clockOut:c.clockOut||null,clockDateKey:c.clockDateKey||null,clockInTimestamp:Number(c.clockInTimestamp)||null,clockOutTimestamp:Number(c.clockOutTimestamp)||null,clockLog:Array.isArray(c.clockLog)?c.clockLog:[]}; });
     if(cur.type==='emp'&&['pending','employees','liveboard'].includes(staffTab)) renderStaffContent();
+    if(cur.type==='cust'&&String(bookState.step)==='2')renderTimes();
+    if(cur.type==='cust'&&String(bookState.step)==='2b')renderTherapists();
   });
   fbListen('customers', function(docs){
     customers=docs;
@@ -1229,6 +1233,7 @@ function startRealtimeSync(){
     docs.forEach(doc=>{ const p=scheduleDocParts(doc.id); if(!p)return; const copy={...doc}; delete copy.id; delete copy._updated; window[scheduleRuntimeKey(p.year,p.month)]=copy; });
     if(cur.type==='emp'&&staffTab==='schedule') renderStaffContent();
     else if(cur.type==='cust'&&String(bookState.step)==='2')renderTimes();
+    else if(cur.type==='cust'&&String(bookState.step)==='2b')renderTherapists();
   });
   fbListen('settings', function(docs){
     const c=docs.find(x=>x.id==='customSvcs'); if(c&&Array.isArray(c.list)) customSvcs=c.list;
@@ -1576,114 +1581,9 @@ let therapistClock = {
 // 老闆目前代理的師傅 ID（老闆打卡時用）
 let bossActingAs = null; // 老闆目前代理的師傅，登入後在打卡區選擇
 
-// 115年5月排班表（2026年5月）
-// 班別：17=09:30-14:00, 18=19:00-22:00, △=休假
-const SCHEDULE_2026_05 = {
-  'T043': {
-    1:'18',2:'OFF',3:'17',4:'17',5:'OFF',6:'18',7:'18',8:'OFF',9:'OFF',
-    10:'18',11:'OFF',12:'17',13:'18',14:'OFF',15:'17',16:'17',17:'OFF',
-    18:'OFF',19:'17',20:'18',21:'OFF',22:'OFF',23:'17',24:'OFF',
-    25:'18',26:'18',27:'OFF',28:'OFF',29:'18',30:'17',31:'OFF'
-  },
-  'T031': {
-    1:'10-22',2:'13-20',3:'OFF',4:'10-16',5:'10-19',6:'10-16',7:'10-19',
-    8:'10-26',9:'10-20',10:'10-20',11:'10-18',12:'10-16',13:'10-17',
-    14:'10-16',15:'10-17',16:'10-20',17:'10-18',18:'10-16',19:'10-17',
-    20:'OFF',21:'10-17',22:'10-16',23:'10-20',24:'13-18',25:'10-16',
-    26:'10-17',27:'10-17',28:'10-17',29:'10-17',30:'10-20',31:'10-18'
-  },
-  'T026': {
-    1:'14-21',2:'14-21',3:'14-21',4:'14-21',5:'14-21',6:'14-21',7:'14-21',
-    8:'14-21',9:'14-21',10:'14-21',11:'14-21',12:'14-21',13:'14-21',
-    14:'14-21',15:'14-21',16:'14-21',17:'14-21',18:'14-21',19:'14-21',
-    20:'14-21',21:'14-21',22:'14-21',23:'14-21',24:'14-21',25:'14-21',
-    26:'14-21',27:'14-21',28:'14-21',29:'14-21',30:'14-21',31:'14-21'
-  },
-  'T_GUO': {},
-  'T_HON': {}
-};
-
-const SCHEDULE_2026_07 = {
-  'T_GUO': {
-    1:'7-23',2:'7-23',3:'7-23',4:'7-23',5:'7-23',6:'7-23',7:'7-23',8:'7-23',
-    9:'7-23',10:'7-23',11:'7-23',12:'7-23',13:'7-23',14:'7-23',15:'7-23',16:'7-23',
-    17:'7-23',18:'7-23',19:'7-23',20:'7-23',21:'7-23',22:'7-23',23:'7-23',24:'7-23',
-    25:'7-23',26:'7-23',27:'7-23',28:'7-23',29:'7-23',30:'7-23',31:'7-23'
-  },
-  'T_HON': {
-    1:'20-22',2:'20-22',3:'20-22',4:'全',5:'全',
-    6:'10-18',7:'10-18',8:'10-18',9:'10-18',10:'10-18',11:'全',
-    12:'20-22',13:'20-22',14:'20-22',15:'20-22',16:'20-22',
-    17:'全',18:'全',19:'10-18',20:'10-18',21:'10-18',22:'10-18',23:'10-18',24:'全',
-    25:'20-22',26:'20-22',27:'20-22',28:'20-22',29:'20-22',30:'20-22',31:'20-22'
-  },
-  'T031': {
-    1:'10-19',2:'10-19',3:'10-11',4:'10-19',5:'10-19',6:'10-19',7:'10-19',
-    8:'10-19',9:'10-19',10:'10-19',11:'10-19',12:'10-19',13:'OFF',
-    14:'10-19',15:'10-19',16:'10-19',17:'10-19',18:'10-19',19:'OFF',
-    20:'10-19',21:'10-19',22:'10-19',23:'10-19',24:'10-19',25:'10-19',
-    26:'10-19',27:'OFF',28:'10-19',29:'10-19',30:'10-19',31:'10-19'
-  },
-  'T026': {
-    1:'14-18',2:'14-18',3:'14-18',4:'14-18',5:'14-18',6:'14-18',7:'14-18',
-    8:'14-18',9:'14-18',10:'OFF',11:'OFF',12:'OFF',13:'14-18',14:'14-18',
-    15:'14-18',16:'OFF',17:'14-18',18:'14-18',19:'14-18',20:'14-18',21:'14-18',
-    22:'14-18',23:'14-18',24:'14-18',25:'14-18',26:'14-18',27:'14-18',
-    28:'14-18',29:'14-18',30:'14-18',31:'14-18'
-  },
-  'T007': {
-    1:'14-18',2:'14-18',3:'14-18',4:'OFF',5:'OFF',6:'14-18',7:'14-18',
-    8:'14-18',9:'14-18',10:'14-18',11:'OFF',12:'OFF',13:'14-18',14:'14-18',
-    15:'14-18',16:'14-18',17:'14-18',18:'OFF',19:'OFF',20:'14-18',21:'14-18',
-    22:'14-18',23:'14-18',24:'14-18',25:'OFF',26:'OFF',27:'14-18',28:'14-18',
-    29:'14-18',30:'14-18',31:'14-18'
-  },
-  'T043': {
-    1:'18',2:'OFF',3:'16',4:'18',5:'OFF',6:'18',7:'17',8:'18',
-    9:'18',10:'18',11:'OFF',12:'18',13:'OFF',14:'OFF',15:'OFF',16:'OFF',
-    17:'OFF',18:'16',19:'18',20:'OFF',21:'OFF',22:'18',23:'18',
-    24:'OFF',25:'OFF',26:'OFF',27:'OFF',28:'18',29:'16',30:'18',31:'OFF'
-  }
-};
-
-// 115年10月紙本班表（2026年10月）
-const SCHEDULE_2026_10 = {
-  'T_GUO': {
-    1:'12-22',2:'18-22',3:'12-22',4:'12-22',5:'12-22',6:'12-22',7:'12-22',8:'12-22',
-    9:'18-22',10:'12-22',11:'12-22',12:'12-22',13:'12-22',14:'12-22',15:'12-22',16:'18-22',
-    17:'12-22',18:'12-22',19:'12-22',20:'12-22',21:'12-22',22:'12-22',23:'18-22',24:'12-22',
-    25:'12-22',26:'12-22',27:'12-22',28:'12-22',29:'12-22',30:'18-22',31:'12-22'
-  },
-  'T_HON': {
-    1:'全',2:'全',3:'全',4:'全',5:'16:30-22:00',6:'16:30-22:00',7:'16:30-22:00',8:'16:30-22:00',9:'16:30-22:00',
-    10:'全',11:'全',12:'10-18',13:'10-18',14:'10-18',15:'10-18',16:'10-18',17:'全',18:'全',
-    19:'20:30-22:00',20:'20:30-22:00',21:'20:30-22:00',22:'20:30-22:00',23:'20:30-22:00',24:'全',25:'全',
-    26:'10-18',27:'10-18',28:'10-18',29:'10-18',30:'10-18',31:'全'
-  },
-  'T031': {
-    1:'10-19',2:'10-19',3:'10-19',4:'10-19',5:'10-19',6:'10-19',7:'OFF',8:'10-19',
-    9:'10-19',10:'10-19',11:'10-19',12:'10-19',13:'10-19',14:'OFF',15:'10-19',16:'10-19',
-    17:'10-19',18:'10-19',19:'10-19',20:'10-19',21:'OFF',22:'10-19',23:'10-19',24:'10-19',
-    25:'10-19',26:'10-19',27:'10-19',28:'OFF',29:'10-19',30:'10-19',31:'10-19'
-  },
-  'T026': {
-    1:'12-20',2:'12-20',3:'12-20',4:'OFF',5:'12-20',6:'12-20',7:'12-20',8:'12-20',
-    9:'12-20',10:'12-20',11:'OFF',12:'12-20',13:'12-20',14:'12-20',15:'12-20',16:'12-20',
-    17:'12-20',18:'OFF',19:'12-20',20:'12-20',21:'12-20',22:'12-20',23:'12-20',24:'12-20',
-    25:'OFF',26:'12-20',27:'12-20',28:'12-20',29:'12-20',30:'12-20',31:'12-20'
-  },
-  'T043': {
-    1:'OFF',2:'OFF',3:'18-22',4:'OFF',5:'OFF',6:'OFF',7:'17-22',8:'OFF',9:'OFF',10:'18-22',
-    11:'18-22',12:'17-22',13:'17-22',14:'OFF',15:'18-22',16:'OFF',17:'OFF',18:'18-22',
-    19:'OFF',20:'17-22',21:'18-22',22:'OFF',23:'OFF',24:'18-22',25:'OFF',26:'OFF',
-    27:'17-22',28:'17-22',29:'17-22',30:'18-22',31:'18-22'
-  },
-  'T007': {}
-};
-
 function getScheduleForMonth(year, month){
   if(month===undefined){ month=year; year=new Date().getFullYear(); }
-  const builtIn=year===2026&&month===5?SCHEDULE_2026_05:year===2026&&month===7?SCHEDULE_2026_07:year===2026&&month===10?SCHEDULE_2026_10:null;
+  const builtIn=TherapistSchedule.builtInMonth(year,month);
   const runtime=window[scheduleRuntimeKey(year,month)];
   if(runtime){
     if(builtIn)Object.keys(builtIn).forEach(tid=>{runtime[tid]={...(builtIn[tid]||{}),...(runtime[tid]||{})};});
@@ -1699,23 +1599,7 @@ function parseScheduleDate(dateStr){
   const p=parseDateInput(dateStr,bookState.calY||new Date().getFullYear());
   return p;
 }
-function parseShiftClock(value,allow24=false){
-  const match=String(value||'').trim().match(/^(\d{1,2})(?::(\d{2}))?$/);
-  if(!match)return null;
-  const hour=Number(match[1]),minute=Number(match[2]||0);
-  if(minute<0||minute>59||hour<0||hour>24||(hour===24&&(!allow24||minute!==0)))return null;
-  return hour*60+minute;
-}
-function formatShiftClock(minutes){
-  if(minutes===1440)return '24:00';
-  return pad2(Math.floor(minutes/60))+':'+pad2(minutes%60);
-}
-function parseShiftRange(value){
-  const match=String(value||'').trim().match(/^(\d{1,2}(?::\d{2})?)-(\d{1,2}(?::\d{2})?)$/);
-  if(!match)return null;
-  const start=parseShiftClock(match[1],false),end=parseShiftClock(match[2],true);
-  return start!==null&&end!==null&&start<end?{start,end,label:formatShiftClock(start)+'–'+formatShiftClock(end)}:null;
-}
+const {parseShiftClock,formatShiftClock,parseShiftRange} = TherapistSchedule;
 function getShiftLabel(therapistId, dateStr){
   if(!dateStr) return '請先選擇日期時段';
   const p=parseScheduleDate(dateStr); if(!p) return '日期格式錯誤';
@@ -1734,24 +1618,25 @@ function isTherapistWorking(therapistId,dateStr,timeStr){
   const p=parseScheduleDate(dateStr); if(!p) return false;
   const sched=getScheduleForMonth(p.y,p.m)[therapistId];
   if(!sched) return false;
-  const dayInfo=sched[p.d];
-  if(!dayInfo || dayInfo==='OFF') return false;
-  const mins=timeToMinutes(timeStr), duration=selectedTotalDuration(), finish=mins+duration;
-  if(dayInfo==='17') return mins>=570 && finish<=840;
-  if(dayInfo==='18') return mins>=1140 && finish<=1320;
-  if(dayInfo==='全') return true;
-  const range=parseShiftRange(dayInfo);
-  if(range) return mins>=range.start && finish<=range.end;
-  return false;
+  const start=timeToMinutes(timeStr);
+  const end=start+selectedTotalDuration();
+  return TherapistSchedule.onShift(sched[p.d],start,end) && !TherapistSchedule.clockedOutBeforeEnd(therapistClock[therapistId],p.key,end);
 }
 function staffBusy(candidate){
   return TherapistSchedule.conflicts(candidate, bookings, id => employees.find(e => e.id === id));
 }
 function requestedStaffBusy(id, dateKey, time){
-  return staffBusy({status:'new',therapistId:id,dateKey,time,durationMinutes:selectedTotalDuration()});
+  const candidate={status:'new',therapistId:id,dateKey,time,durationMinutes:selectedTotalDuration()};
+  const employeeFor=key=>employees.find(e=>e.id===key);
+  if(TherapistSchedule.conflicts(candidate,bookings,employeeFor)) return true;
+  const rows=TherapistSchedule.capacityRows(candidate,bookings);
+  return !TherapistSchedule.hasCapacity(candidate,rows,employeeFor,date=>{
+    const [year,month]=date.split('-').map(Number);
+    return getScheduleForMonth(year,month);
+  },false,id=>therapistClock[id]);
 }
 function anyTherapistWorking(dateStr,timeStr){
-  return THERAPISTS.some(t=>isTherapistWorking(t.id,dateStr,timeStr) && !requestedStaffBusy(t.id,dateStr,timeStr));
+  return !!dateStr && !!timeStr && !requestedStaffBusy(null,dateStr,timeStr);
 }
 
 
@@ -1887,6 +1772,10 @@ function renderTimes(){
   for(let mins=570;mins<=1320;mins+=10) allSlots.push(pad2(Math.floor(mins/60))+':'+pad2(mins%60));
   const dateKey=bookState.date?formatDateKey(bookState.calY,bookState.calM+1,bookState.date):'';
   const duration=selectedTotalDuration();
+  if(bookState.time && !anyTherapistWorking(dateKey,bookState.time)){
+    bookState.time=null; bookState.bed=null; bookState.therapist='none';
+    document.getElementById('cs2-btn').disabled=true;
+  }
   document.getElementById('tgrid').innerHTML=`
     <div style="grid-column:1/-1">
       <label class="flbl" for="time-select">選擇時間</label>
@@ -2010,7 +1899,9 @@ function renderTherapists(){
   container.appendChild(hint);
 
   // 不指定
-  container.appendChild(makeCard('none', '🎲', '不指定師傅', '由當天上班師傅承接', false));
+  const available = anyTherapistWorking(selectedDate,selectedTime);
+  container.appendChild(makeCard('none', '🎲', '不指定師傅', available?'由當天上班師傅承接':'此時段已無可安排的師傅', !available));
+  document.querySelector('#cs2b .pbtn').disabled = !available || (sel !== 'none' && (!isTherapistWorking(sel,selectedDate,selectedTime) || requestedStaffBusy(sel,selectedDate,selectedTime)));
 
   // 各師傅
   THERAPISTS.forEach(function(t){
@@ -2093,7 +1984,7 @@ async function submitBook(){
     if(bookState.couponId){const usable=selectedCoupon?couponUsableForBooking(selectedCoupon,svcPrice,dateKey,cur.user.id,svcs):{ok:false,message:'找不到所選優惠券'};if(!usable.ok){alert(usable.message||'此優惠券目前無法使用');renderSummary();return;}}
     if(isTimePast(dateKey,bookState.time,0)){ alert('這個時段已經過了，請重新選擇時間'); return; }
     if(!appointmentFitsBusinessHours(bookState.time,durationMinutes)){ alert('所選服務的總時間會超出營業時段，請調整開始時間或服務項目'); return; }
-    if(!anyTherapistWorking(dateKey,bookState.time)){alert('此時段沒有可安排的師傅，請重新選擇時間');return;}
+    if(!anyTherapistWorking(dateKey,bookState.time)){alert('此時段沒有可安排的師傅，請重新選擇時間');pickT('');showStep(2);return;}
     if(bookState.therapist!=='none'&&!isTherapistWorking(bookState.therapist,dateKey,bookState.time)){alert('指定師傅在此時段沒有上班，請重新選擇');return;}
     if(bookState.therapist!=='none' && requestedStaffBusy(bookState.therapist,dateKey,bookState.time)){
       alert('指定師傅在這段時間已有預約，請重新選擇。');showStep('2b');return;
@@ -2116,7 +2007,8 @@ async function submitBook(){
     document.getElementById('success-sum').innerHTML=`<div class="sum-row"><span class="sum-lbl">服務項目</span><span>${esc(b.svc)}</span></div><div class="sum-row"><span class="sum-lbl">日期時段</span><span>${esc(b.date)} ${esc(b.time)}</span></div><div class="sum-row"><span class="sum-lbl">服務原價</span><span>NT$${Number(b.subtotalPrice||b.price).toLocaleString()}</span></div>${b.coupon?`<div class="sum-row"><span class="sum-lbl">優惠券</span><span>${esc(b.coupon.name)} －NT$${Number(b.discountAmount||0).toLocaleString()}</span></div>`:''}<div class="sum-row"><span class="sum-lbl">預計應付</span><span style="font-weight:700;color:var(--green)">NT$${payable.toLocaleString()}</span></div>${b.bed?`<div class="sum-row"><span class="sum-lbl">床位</span><span>${b.bed}號床</span></div>`:''}${b.therapistName?`<div class="sum-row"><span class="sum-lbl">指定師傅</span><span>${esc(b.therapistName)}</span></div>`:'<div class="sum-row"><span class="sum-lbl">指定師傅</span><span>不指定</span></div>'}`;
     showStep(5);
   }catch(e){
-    if(e?.code==='therapist-conflict'){alert(e.publicMessage);showStep('2b');}
+    if(e?.code==='staff-capacity'){alert(e.publicMessage);pickT('');showStep(2);}
+    else if(e?.code==='therapist-conflict'){alert(e.publicMessage);showStep('2b');}
     else if(e&&e.code==='bed-conflict') alert('剛剛有其他客人先訂到這個床位，請重新選擇床位或時間');
     else if(e&&e.code==='coupon-unavailable'){alert(e.publicMessage||'優惠券已在其他預約使用，請重新選擇');renderSummary();}
     else { console.error(e); alert('預約儲存失敗，請確認網路後再試一次'); }
@@ -2471,7 +2363,7 @@ async function acceptBook(id){
     lineLog.unshift({to:'客人',name:accepted.name,msg:custMsg,time:nowT}); lineLog.unshift({to:'員工',name:assignedName,msg:staffMsg,time:nowT});
     renderStaffNav(); renderStaffContent();
   }catch(e){
-    if(e?.code==='therapist-conflict') alert(e.publicMessage);
+    if(['therapist-conflict','staff-capacity'].includes(e?.code)) alert(e.publicMessage);
     else if(e&&e.code==='booking-taken') alert('此預約已被其他員工接走，畫面將自動更新');
     else alert('接案資料儲存失敗，請確認網路後再試一次');
   }
@@ -3206,7 +3098,7 @@ async function submitManual(){
     }
     notifyLine('/api/notify/accepted',{empId:acceptEmp.id,empName:acceptEmp.name,name,phone:b.phone,svc:b.svc,dur:b.dur,date:b.date,time,price:b.price,note:b.note});
     toast('✅ 已為 '+name+' 建立預約！'+(isNew?'（新客人）':isMember?'（會員）':'')+welcomeNotice+' LINE通知發送中','sys','手動預約成功'); swStaffTab('accepted');
-  }catch(e){ if(e?.code==='therapist-conflict')alert(e.publicMessage);else if(e&&e.code==='bed-conflict')alert('剛剛有其他人先使用這個床位，請重新選擇'); else{console.error(e);alert('手動預約儲存失敗，請確認網路後再試');} }
+  }catch(e){ if(['therapist-conflict','staff-capacity'].includes(e?.code))alert(e.publicMessage);else if(e&&e.code==='bed-conflict')alert('剛剛有其他人先使用這個床位，請重新選擇'); else{console.error(e);alert('手動預約儲存失敗，請確認網路後再試');} }
   finally{endAction('manual');}
 }
 
@@ -3727,7 +3619,7 @@ async function startService(bookId){
     }
     timerAlertsShown.delete(bookId);toast('▶️ 打單開始：'+b.name+' / '+b.svc,'sys','服務開始');renderStaffContent();startTimerLoop();
   }
-  catch(e){if(e?.code==='therapist-conflict')alert(e.publicMessage);else if(e&&e.code==='not-owner')alert('只能開始自己承接的服務');else if(e&&e.code==='booking-state-changed')alert('此預約已在其他裝置開始或狀態已變更');else alert('開始服務儲存失敗，請確認網路後再試');}
+  catch(e){if(['therapist-conflict','staff-capacity'].includes(e?.code))alert(e.publicMessage);else if(e&&e.code==='not-owner')alert('只能開始自己承接的服務');else if(e&&e.code==='booking-state-changed')alert('此預約已在其他裝置開始或狀態已變更');else alert('開始服務儲存失敗，請確認網路後再試');}
   finally{endAction('start_'+bookId);}
 }
 
@@ -3823,7 +3715,7 @@ async function addTime(bookId, mins){
     const affected=bookings.filter(x=>x.id!==bookId&&Number(x.bed)===Number(b.bed)&&bookingDateKey(x)===bookingDateKey(b)&&x.status!=='declined').filter(x=>{const xi=bookingInterval(x);return intervalsOverlap(bi.start,bi.end,xi.start,xi.end);});
     if(affected.length>0) toast('⚠️ 注意：同床位後續客人可能受影響，請確認','sys','床位提醒');
     renderStaffContent(); if(b.startTime&&!b.endTime)startTimerLoop();
-  }catch(e){if(e?.code==='therapist-conflict')alert(e.publicMessage);else if(e&&e.code==='not-owner')alert('只能替自己承接的服務加時');else if(e&&e.code==='booking-state-changed')alert('服務已完成或狀態已變更，無法加時');else if(e&&e.code==='too-much-time')alert('累計加時不可超過 1440 分鐘');else alert('加時資料儲存失敗，請確認網路後再試');}
+  }catch(e){if(['therapist-conflict','staff-capacity'].includes(e?.code))alert(e.publicMessage);else if(e&&e.code==='not-owner')alert('只能替自己承接的服務加時');else if(e&&e.code==='booking-state-changed')alert('服務已完成或狀態已變更，無法加時');else if(e&&e.code==='too-much-time')alert('累計加時不可超過 1440 分鐘');else alert('加時資料儲存失敗，請確認網路後再試');}
   finally{endAction('addtime_'+bookId);}
 }
 
@@ -4154,7 +4046,7 @@ async function doSaveEdit(newName,newPhone,newSvc,dp,newTime,newBed,newNote,newT
     },{force});
     Object.assign(b,updated);
     toast('✅ 已修改：'+b.name+' / '+b.date+' '+b.time+(newThName?' ・ 師傅→'+newThName:''),'sys','修改成功');closeEditModal();renderStaffContent();
-  }catch(e){if(e?.code==='therapist-conflict')alert(e.publicMessage);else if(e&&e.code==='bed-conflict')alert('床位已被其他預約占用，請重新選擇');else if(e&&e.code==='not-owner')alert('只能修改自己承接的預約');else if(e&&e.code==='booking-state-changed')alert('預約狀態已在其他裝置變更，請重新確認');else alert('修改預約儲存失敗，請確認網路後再試一次');}
+  }catch(e){if(['therapist-conflict','staff-capacity'].includes(e?.code))alert(e.publicMessage);else if(e&&e.code==='bed-conflict')alert('床位已被其他預約占用，請重新選擇');else if(e&&e.code==='not-owner')alert('只能修改自己承接的預約');else if(e&&e.code==='booking-state-changed')alert('預約狀態已在其他裝置變更，請重新確認');else alert('修改預約儲存失敗，請確認網路後再試一次');}
   finally{endAction('edit_'+editId);}
 }
 

@@ -95,6 +95,8 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
       // Read everything first; all writes, coupon release, lock, and audit commit together.
       const staffLock = key => db.collection('bedLocks').doc(key);
       await staffSchedule.guard(current, next, {
+        async clock(id){return (await tx.get(db.collection('clocks').doc(id))).data();},
+        async scheduleDoc(key){return (await tx.get(db.collection('schedules').doc(key))).data();},
         async revision(key){return Number((await tx.get(staffLock(key))).data()?.revision) || 0;},
         async openBookings(){
           const results = await Promise.all(['new','accepted'].map(status =>
