@@ -5,12 +5,13 @@ const crypto=require('node:crypto');
 const express=require('express');
 const C=require('../booking-correction');
 const {createBookingCorrectionService,installBookingCorrectionRoutes}=require('../booking-correction-api');
-const ADMIN='test-only-management-code';
-const boss={id:'boss',password:'test-only-boss-password'},manager={id:'manager',password:'test-only-manager-password'};
+const ADMIN=crypto.randomUUID();
+const employeePassword=crypto.randomUUID();
+const boss={id:'boss',password:crypto.randomUUID()},manager={id:'manager',password:crypto.randomUUID()};
 const item={id:1,name:'全背徒手調理放鬆',price:800,durationMinutes:60,durationLabel:'60分'};
 const foot={id:7,name:'腳底按摩筋膜調理放鬆',price:900,durationMinutes:60,durationLabel:'60分'};
 const bowl={id:20,name:'頌缽音波課程（一對一）',price:2000,durationMinutes:60,durationLabel:'60分'};
-const base={id:'B001',name:'測試客人',custId:'C001',phone:'0912345678',status:'accepted',dateKey:'2026-10-20',date:'10/20',year:2026,time:'14:00',bed:1,
+const base={id:'B001',name:'測試客人',custId:'C001',status:'accepted',dateKey:'2026-10-20',date:'10/20',year:2026,time:'14:00',bed:1,
   svc:item.name,items:[item],dur:'60分',durationMinutes:60,price:800,subtotalPrice:800,originalPrice:800,payablePrice:800,discountAmount:0,note:'原備註',extraMins:0,
   startTime:null,endTime:null,acceptedBy:'employee',_updated:'2026-10-19T10:00:00Z'};
 const coupon={instanceId:'CP001',name:'指定頌缽體驗券',code:'BOWL90',type:'percent',value:10,minSpend:0,serviceScope:'selected_services',applicableServiceIds:[20],
@@ -19,7 +20,7 @@ const coupon={instanceId:'CP001',name:'指定頌缽體驗券',code:'BOWL90',type
 class MemoryDb{
   constructor(records={}){this.records=new Map(Object.entries({
     'employees/boss':{pw:boss.password,role:'boss',name:'測試店長'},'employees/manager':{pw:manager.password,role:'manager',name:'測試管理人員'},
-    'employees/employee':{pw:'test-only-employee-password',role:'staff'},'bookings/B001':base,...records
+    'employees/employee':{pw:employeePassword,role:'staff'},'bookings/B001':base,...records
   }).map(([key,value])=>[key,structuredClone(value)]));this.lock=Promise.resolve();}
   snap(path){const value=this.records.get(path);return {id:path.split('/').pop(),exists:value!==undefined,data:()=>structuredClone(value)};}
   collection(name){const db=this;return {
@@ -71,7 +72,7 @@ test('completed coupon correction never returns or reissues a consumed coupon',a
 });
 test('completed records require actual boss role AND the private management code',async()=>{
   const f=fixture({'bookings/B001':{...base,status:'done',finalPrice:800}});
-  for(const patch of [{actor:manager},{recoveryCode:'wrong'},{actor:{id:'employee',password:'test-only-employee-password',role:'boss'}}]){
+  for(const patch of [{actor:manager},{recoveryCode:'wrong'},{actor:{id:'employee',password:employeePassword,role:'boss'}}]){
     await assert.rejects(f.service.correct(input(f,patch)),error=>error.status===403);
   }
   assert.equal(audits(f).length,0);assert.equal(f.db.records.get('bookings/B001').finalPrice,800);
@@ -122,22 +123,35 @@ test('bed buffer can be zero; adjacent slots do not become false conflicts',asyn
   const f=fixture({'settings/appConfig':{bedBuffer:0},'bookings/B002':{...base,id:'B002',time:'15:00'}});
   assert.equal((await f.service.correct(input(f))).booking.svc,foot.name);
 });
-test('unassigned booking may end at closing but cannot be extended past closing', async () => {
-  const original = { ...base, bed: null, time: '20:30' };
-  const f = fixture({ 'bookings/B001': original });
-  await assert.rejects(
-    f.service.correct(input(f, { items: [{ ...item, durationMinutes: 120 }] })),
-    /AFTER_CLOSING/
-  );
-  assert.deepEqual(f.db.records.get('bookings/B001'), original);
-  assert.equal(audits(f).length, 0);
-  const result = await f.service.correct(input(f, { items: [{ ...item, durationMinutes: 90 }] }));
-  assert.equal(result.booking.durationMinutes, 90);
+const scraping={id:16,name:'刮痧/拔罐',price:600,durationMinutes:40,durationLabel:'40分'};
+const oil={id:2,name:'全背油推調理放鬆',price:800,durationMinutes:60,durationLabel:'60分'};
+const lateBooking={...base,time:'21:30',items:[scraping],svc:scraping.name,durationMinutes:40,price:600};
+test('boss adds oil massage to a 21:30 scraping booking before or after pressing start',async()=>{
+  for(const status of ['new','accepted','started']){
+    const booking={...lateBooking,status:status==='started'?'accepted':status,
+      startTime:status==='started'?'21:30':null,acceptedBy:status==='new'?null:base.acceptedBy};
+    const f=fixture({'bookings/B001':booking,'schedules/month_2026_10':{T031:{20:'19-22'}}});
+    const {booking:saved}=await f.service.correct(input(f,{items:[scraping,oil]}));
+    assert.equal(saved.durationMinutes,100);
+    assert.equal(saved.payablePrice,1400);
+    assert.equal(saved.startTime,booking.startTime);
+    assert.equal(saved.status,booking.status);
+    assert.equal(f.db.records.get('bedLocks/2026-10-20_bed1').reservations[0].end,23*60+10+10);
+    assert.equal(audits(f).length,1);
+  }
 });
-
-test('unstarted service extension past closing is rejected',async()=>{
-  const f=fixture({'bookings/B001':{...base,time:'21:00'}});
-  await assert.rejects(f.service.correct(input(f,{items:[{...item,price:1600,durationMinutes:120}]})),/AFTER_CLOSING/);
+test('manager retains the closing rule on pending extensions and staff cannot claim the boss role',async()=>{
+  const f=fixture({'bookings/B001':{...lateBooking,bed:null}});
+  await assert.rejects(f.service.correct(input(f,{actor:{...manager,role:'boss'},items:[scraping,oil]})),/AFTER_CLOSING/);
+  await assert.rejects(f.service.correct(input(f,{actor:{id:'employee',password:employeePassword,role:'boss'},items:[scraping,oil]})),/ROLE_DENIED/);
+  assert.equal(audits(f).length,0);
+});
+test('overtime correction keeps full bed, primary and helper conflict checks',async()=>{
+  for (const [bed,therapistId,supportId,error] of [[1,'T043',null,/BED_CONFLICT/],[2,'T031',null,/THERAPIST_CONFLICT/],[2,'T043','T031',/THERAPIST_CONFLICT/]]){
+    const f=fixture({'bookings/B001':{...lateBooking,therapistId:'T031'},'bookings/B002':{...base,id:'B002',time:'22:30',bed,therapistId,supportId}});
+    await assert.rejects(f.service.correct(input(f,{items:[scraping,oil]})),error);
+    assert.equal(audits(f).length,0);
+  }
 });
 test('stale data, changed status, or a concurrent amount correction never overwrite the latest booking',async()=>{
   for(const change of [{status:'done',finalPrice:800},{note:'另一台已更新'},{price:900,finalPrice:650}]){

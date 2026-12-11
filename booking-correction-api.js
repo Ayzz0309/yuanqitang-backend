@@ -65,10 +65,14 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
         if(result.releaseCoupon){const coupon={...wallet[index],status:'available',used:false,releasedAt:new Date(clock()).toISOString()};delete coupon.reservedBookingId;delete coupon.reservedAt;wallet[index]=coupon;}
         customer={...customer,coupons:wallet,couponUpdatedAt:new Date(clock()).toISOString()};
       }
-      if (current.status !== 'done' && !current.startTime) {
+      if (current.status !== 'done' && actor.role === 'boss') {
+        const {start,end} = interval(next,0);
+        next.flexibleHours = start < staffSchedule.customerOpen || end > staffSchedule.customerClose;
+      }
+      if (current.status !== 'done' && !current.startTime && actor.role !== 'boss') {
         const oldEnd = interval(current, 0).end;
         const newEnd = interval(next, 0).end;
-        if (newEnd > oldEnd && newEnd > 22 * 60) {
+        if (newEnd > oldEnd && newEnd > staffSchedule.customerClose) {
           throw fail(409, 'AFTER_CLOSING', '新服務總時間超過 22:00，請先調整預約時間');
         }
       }
@@ -83,6 +87,8 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
         const all=await tx.get(db.collection('bookings').where('dateKey','==',key));
         const currentInterval=interval(next,buffer);
         if(!Number.isFinite(currentInterval.start)||!Number.isFinite(currentInterval.end))throw fail(400,'TIME_INVALID','預約開始時間不正確');
+        await staffSchedule.checkAdjacentBedDays(next,currentInterval,buffer,async day =>
+          (await tx.get(db.collection('bedLocks').doc(day+'_bed'+current.bed))).data()?.reservations);
         const rows=(Array.isArray(lockData.reservations)?lockData.reservations:[]).filter(row=>row&&row.bookingId!==bookingId&&row.status!=='declined');
         const comparisons=rows.concat(all.docs.filter(doc=>doc.id!==bookingId).map(doc=>doc.data()).filter(b=>b.status!=='declined'&&Number(b.bed)===Number(current.bed)).map(b=>interval(b,buffer)));
         if(comparisons.some(other=>currentInterval.start<Number(other.end)&&currentInterval.end>Number(other.start)))throw fail(409,'BED_CONFLICT','新服務時間與同床位其他預約重疊，請先換床位或調整時間');

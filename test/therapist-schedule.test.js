@@ -55,7 +55,9 @@ function screen(seed = {}) {
     }
   };
   const ctx = vm.createContext({TherapistSchedule:staff,db:async()=>({}),fs:()=>sdk,bookingDateKey:correction.dateKey,
-    bookingInterval:b=>{const s=staff.windowFor(b);return {start:s.start/60000,end:s.end/60000+10};},
+    bedBuffer:10,bookingInterval:b=>{const slot=staff.windowFor(b);
+      const zero=Date.parse(correction.dateKey(b)+'T00:00:00+08:00');
+      return {start:(slot.start-zero)/60000,end:(slot.end-zero)/60000+10};},
     intervalsOverlap:(a,b,c,d)=>a<d&&c<b,now:()=>'09:00',bookings:[],employees:[],selectedTotalDuration:()=>60,
     therapistClock:Object.fromEntries(staff.roster.map(t=>[t.id,records.get('clocks/'+t.id)])),
     getScheduleForMonth:(y,m)=>records.get('schedules/month_'+y+'_'+m)||{}});
@@ -175,4 +177,29 @@ test('a chained unassigned order cannot switch therapists in the middle', async 
 test('simultaneous named and unassigned requests can share a time with two available therapists', async () => {
   const {ctx}=screen({[monthKey]:shifts});
   await Promise.all([ctx.createBookingAtomic(request),ctx.createBookingAtomic({...request,id:'C',bed:3,therapistId:'T031'})]);
+});
+
+test('public booking window checks the full service on selection and submission', async () => {
+  for (const [time,minutes,allowed] of [['09:50',40,false],['10:00',40,true],['21:20',40,true],['21:30',40,false],['22:00',40,false]]) {
+    const {ctx}=screen({[monthKey]:{T031:{10:'全'}}});
+    assert.equal(staff.fitsCustomerHours(time,minutes),allowed);
+    const submit=ctx.createBookingAtomic({...request,id:time,time,durationMinutes:minutes});
+    if (allowed) await submit;
+    else await assert.rejects(submit,{code:'customer-hours'});
+  }
+});
+test('managerial overtime on a 22:00 shift reserves its entire interval for a single therapist',async()=>{
+  const {ctx}=screen({[monthKey]:{T031:{10:'10-22'}}});
+  const late={...request,custId:'MANUAL',status:'accepted',time:'21:30',durationMinutes:100,flexibleHours:true};
+  await ctx.createBookingAtomic(late);
+  await assert.rejects(ctx.createBookingAtomic({...late,id:'late2',bed:3,time:'22:45'}),{code:'staff-capacity'});
+});
+test('overnight bed and cleanup reservations cannot race across midnight on separate date locks',async()=>{
+  const {ctx,records}=screen();
+  const late={...first,time:'23:00',durationMinutes:70};
+  const early={...second,status:'accepted',dateKey:'2026-11-28',bed:1,time:'00:15',therapistId:'T043'};
+  const results=await Promise.allSettled([ctx.createBookingAtomic(late),ctx.createBookingAtomic(early)]);
+  assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
+  assert.equal(results.find(x=>x.status==='rejected').reason.code,'bed-conflict');
+  assert.equal([...records.keys()].filter(k=>k.startsWith('bookings/')).length,1);
 });

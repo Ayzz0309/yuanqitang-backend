@@ -148,8 +148,33 @@
     const range = {'17':{start:570,end:840},'18':{start:1140,end:1320},'全':{start:0,end:1440}}[value] || parseShiftRange(value);
     return !!range && range.start <= start && end <= range.end;
   }
+  const customerOpen = 10 * 60, customerClose = 22 * 60;
+  function fitsCustomerHours(time, duration) {
+    const start = parseShiftClock(time);
+    return start !== null && start >= customerOpen && duration > 0 && start + Number(duration) <= customerClose;
+  }
   const dayMs = 86400000;
   const taipeiOffset = 8 * 3600000;
+  // Bed reservations are stored in minutes relative to their own booking date.
+  // Read neighbouring locks in the same transaction so concurrent overnight
+  // bookings on opposite sides of midnight cannot both reserve the bed.
+  async function checkAdjacentBedDays(row, interval, buffer, readDay) {
+    const day = booking.dateKey(row);
+    const midnight = Date.parse(day + 'T00:00:00Z');
+    const first = Math.floor((interval.start - 1440 - buffer) / 1440);
+    const last = Math.ceil(interval.end / 1440) - 1;
+    for (let offset = first; offset <= last; offset++) {
+      if (offset === 0) continue;
+      const key = new Date(midnight + offset * dayMs).toISOString().slice(0,10);
+      const rows = await readDay(key) || [];
+      const delta = offset * 1440;
+      if (rows.some(other => other && other.bookingId !== row.id && other.status !== 'declined' &&
+          interval.start < Number(other.end) + delta && interval.end > Number(other.start) + delta)) {
+        throw Object.assign(new Error('BED_CONFLICT'), {code:'bed-conflict',status:409,
+          publicMessage:'這個床位與跨日預約的服務或整理時間重疊，請換床位或調整時間。'});
+      }
+    }
+  }
   function windowFor(row) {
     if (!row || !['accepted', 'new'].includes(row.status)) return null;
     let start = row.startTime && Number(row.startTimestamp);
@@ -236,7 +261,12 @@
       const date = dateOf(slot), day = Number(date.slice(-2)), month = monthFor(date);
       const start = ((slot.start + taipeiOffset) % dayMs) / 60000;
       const end = start + (slot.end - slot.start) / 60000;
-      const eligible = roster.filter(t => onShift(month?.[t.id]?.[day],start,end) &&
+      // For an approved overtime order without a named therapist, find one
+      // shift covering its in-hours portion. Reserve the entire actual interval.
+      const clamp = minute => Math.min(customerClose, Math.max(customerOpen, minute));
+      const shiftStart = row.flexibleHours === true ? clamp(start) : start;
+      const shiftEnd = row.flexibleHours === true ? clamp(end) : end;
+      const eligible = roster.filter(t => onShift(month?.[t.id]?.[day],shiftStart,shiftEnd) &&
         !clockedOutBeforeEnd(clockFor?.(t.id),date,end)).map(t => t.id);
       if (fixed) {
         if (!eligible.includes(primary)) return false;
@@ -265,6 +295,10 @@
   async function guard(current, next, store) {
     const slot = windowFor(next);
     if (!slot) return;
+    if (!current && next.status === 'new' && next.custId && !fitsCustomerHours(next.time,booking.bookingMinutes(next))) {
+      throw Object.assign(new Error('CUSTOMER_HOURS'),{code:'customer-hours',status:409,
+        publicMessage:'客人預約的服務須安排在 10:00 至 22:00 之間。'});
+    }
     const old = windowFor(current);
     if (old && current.status === next.status && current.therapistId === next.therapistId &&
         current.acceptedBy === next.acceptedBy && current.supportId === next.supportId &&
@@ -312,5 +346,5 @@
     }
     for (const [key, revision] of locks) store.bump(key, revision + 1);
   }
-  return {roster, windowFor, conflicts, guard, capacityRows, hasCapacity, onShift, clockedOutBeforeEnd, builtInMonth, parseShiftClock, formatShiftClock, parseShiftRange};
+  return {roster, customerOpen, customerClose, fitsCustomerHours, checkAdjacentBedDays, windowFor, conflicts, guard, capacityRows, hasCapacity, onShift, clockedOutBeforeEnd, builtInMonth, parseShiftClock, formatShiftClock, parseShiftRange};
 });

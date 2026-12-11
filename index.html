@@ -335,7 +335,7 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
   <!-- Firebase SDK -->
   <script src="service-catalog.js?v=2.1.10"></script>
 <script src="booking-correction.js?v=2.1.10"></script>
-<script src="therapist-schedule.js?v=20261210-CAPACITY"></script>
+<script src="therapist-schedule.js?v=20261211-HOURS"></script>
 <script defer src="booking-correction-ui.js?v=2.1.10"></script>
 <script defer src="account-support-ui.js?v=2.1.10"></script>
 <script type="module">
@@ -487,7 +487,7 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
 
     </div>
     <footer class="studio-contact">
-      <div><span>預約時段</span><strong>09:30–22:00</strong><small>依當日師傅班表開放</small></div>
+      <div><span>預約時段</span><strong>10:00–22:00</strong><small>依當日師傅班表開放</small></div>
       <a href="tel:0987450468" aria-label="致電元氣堂 0987-450-468"><span>聯絡元氣堂</span><strong>0987-450-468</strong></a>
     </footer>
     </section>
@@ -568,7 +568,7 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
     </div>
     <div class="cg" id="cal-grid"></div>
     <div style="margin-top:1rem;font-size:11px;font-weight:700;color:var(--pu);letter-spacing:1px;margin-bottom:2px;">選擇時段</div>
-    <div style="font-size:11px;color:var(--text3);margin-bottom:0.5rem;">可選範圍 09:30–22:00，實際時段依當日師傅班表顯示</div>
+    <div style="font-size:11px;color:var(--text3);margin-bottom:0.5rem;">可選範圍 10:00–22:00，實際時段依當日師傅班表顯示</div>
     <div class="tgrid" id="tgrid"></div>
     <button class="pbtn" id="cs2-btn" style="margin-top:1rem" disabled onclick="cGoStep('2c')">確認時段，選床位 →</button>
     <button class="sbtn" onclick="cGoStep(1)">← 返回</button>
@@ -815,6 +815,8 @@ async function prepareEditedBeds(tx, d, f, old, next, force){
     const rows = (data.reservations || []).filter(row => row.bookingId !== next.id);
     if (name === after) {
       const {start, end} = bookingInterval(next);
+      if (!force) await TherapistSchedule.checkAdjacentBedDays(next,{start,end},bedBuffer,async day =>
+        (await tx.get(f.doc(d,'bedLocks',day+'_bed'+next.bed))).data()?.reservations);
       if (!force && rows.some(row => row.status !== 'declined' && intervalsOverlap(start,end,row.start,row.end))) {
         throw Object.assign(new Error('BED_CONFLICT'), {code:'bed-conflict'});
       }
@@ -859,6 +861,8 @@ async function createBookingAtomic(b){
       const rows=Array.isArray(lockData.reservations)?lockData.reservations:[];
       kept=rows.filter(r=>r&&r.bookingId!==b.id);
       const interval=bookingInterval(b);
+      await TherapistSchedule.checkAdjacentBedDays(b,interval,bedBuffer,async day =>
+        (await tx.get(f.doc(d,'bedLocks',day+'_bed'+b.bed))).data()?.reservations);
       const hit=kept.find(r=>r.status!=='declined'&&intervalsOverlap(interval.start,interval.end,Number(r.start),Number(r.end)));
       if(hit){const er=new Error('BED_CONFLICT');er.code='bed-conflict';throw er;}
       kept.push({bookingId:b.id,start:interval.start,end:interval.end,status:b.status||'new',updatedAt:new Date().toISOString()});
@@ -1642,7 +1646,6 @@ function anyTherapistWorking(dateStr,timeStr){
 
 
 const CATS=[{k:'all',l:'全部'},{k:'sound',l:'頌缽音波'},{k:'full',l:'全身調理'},{k:'neck',l:'頌缽筋膜'},{k:'foot',l:'腳底按摩'},{k:'ear',l:'采耳/頭臉'},{k:'belly',l:'腹燭調理'},{k:'half',l:'半身/單品'}];
-const TIMES=['09:30','10:00','10:30','11:00','11:30','12:00','12:30','13:00','13:30','19:00','19:30','20:00','20:30','21:00','21:30'];
 
 function initCustApp(){
   document.getElementById('cust-history').classList.add('hidden');
@@ -1729,10 +1732,7 @@ function selPrice(e,sid,pi){
 }
 
 function appointmentFitsBusinessHours(time,durationMinutes){
-  const start=timeToMinutes(time),end=start+(Number(durationMinutes)||0);
-  // 客人可預約區間為 09:30–22:00；是否真正可預約再依當日師傅班表判斷。
-  // 不可在此硬切 14:00–19:00，因為 10 月已有 10–19、12–20、14–21 等連續班。
-  return start>=570&&end<=1320;
+  return TherapistSchedule.fitsCustomerHours(time,durationMinutes);
 }
 
 function renderCal(){
@@ -1769,7 +1769,7 @@ function pickD(d){
 }
 function renderTimes(){
   const allSlots=[];
-  for(let mins=570;mins<=1320;mins+=10) allSlots.push(pad2(Math.floor(mins/60))+':'+pad2(mins%60));
+  for(let mins=TherapistSchedule.customerOpen;mins<TherapistSchedule.customerClose;mins+=10) allSlots.push(pad2(Math.floor(mins/60))+':'+pad2(mins%60));
   const dateKey=bookState.date?formatDateKey(bookState.calY,bookState.calM+1,bookState.date):'';
   const duration=selectedTotalDuration();
   if(bookState.time && !anyTherapistWorking(dateKey,bookState.time)){
@@ -2009,6 +2009,7 @@ async function submitBook(){
   }catch(e){
     if(e?.code==='staff-capacity'){alert(e.publicMessage);pickT('');showStep(2);}
     else if(e?.code==='therapist-conflict'){alert(e.publicMessage);showStep('2b');}
+    else if(e?.code==='customer-hours') alert(e.publicMessage);
     else if(e&&e.code==='bed-conflict') alert('剛剛有其他客人先訂到這個床位，請重新選擇床位或時間');
     else if(e&&e.code==='coupon-unavailable'){alert(e.publicMessage||'優惠券已在其他預約使用，請重新選擇');renderSummary();}
     else { console.error(e); alert('預約儲存失敗，請確認網路後再試一次'); }
@@ -3035,6 +3036,7 @@ function renderManualBook(){
         <datalist id="mb-time-list">
           ${['10:00','10:30','11:00','11:30','12:00','12:30','13:00','13:30','14:00','14:30','15:00','15:30','16:00','16:30','17:00','17:30','18:00','18:30','19:00','19:30','20:00','20:30','21:00','21:30','22:00'].map(t=>`<option value="${t}">`).join('')}
         </datalist>
+        ${isBoss?'<small>店長可輸入營業時間以外的時段。如由師傅加班，可直接指定該師傅。</small>':''}
       </div>
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
@@ -3081,6 +3083,7 @@ async function submitManual(){
     if(bed && findBedConflicts({dateKey:dp.key,time,durationMinutes,bed}).length){alert('這個床位與現有預約時段重疊，請換床位或時間');return;}
     const thObj=THERAPISTS.find(t=>t.id===therapistId),assignedEmp=therapistId!=='none'?employees.find(e=>employeeTherapistId(e)===therapistId):null,acceptEmp=canManageBookingsSession()?(assignedEmp||cur.user):cur.user,bId='B'+Date.now().toString(36).toUpperCase()+'M';
     b={id:bId,custId:'MANUAL',name,phone:storedPhone,svc:cleanText(svcName,180),dur:durVal,durationMinutes,price:priceVal,date:dp.display,dateKey:dp.key,year:dp.y,time,bed,therapistId:therapistId==='none'?null:therapistId,therapistName:thObj?thObj.name:null,supportId:supportId||null,supportName:supportObj?supportObj.name:null,startTime:null,endTime:null,extraMins:0,status:'accepted',lineId:cleanText(document.getElementById('mb-line').value,80),note:note+(isNew?' ★新客人':isMember?' ★會員':''),acceptedBy:acceptEmp.id,acceptedAt:now(),acceptedAtTimestamp:Date.now(),isNew,isMember};
+    if(isBossSession() && !appointmentFitsBusinessHours(time,durationMinutes)) b.flexibleHours=true;
     const created=await createBookingAtomic(b);b=created.booking;bookings.unshift(b);
     let c=customers.find(c=>storedPhone&&customerPhoneKey(c.phone)===customerPhoneKey(storedPhone));
     const wasMember=!!(c&&c.isMember),createdAt=new Date().toISOString();let customerSaved=true,welcomeNotice='';
@@ -4038,6 +4041,8 @@ async function doSaveEdit(newName,newPhone,newSvc,dp,newTime,newBed,newNote,newT
       if(!['new','accepted'].includes(current.status))throw Object.assign(new Error('STATE_CHANGED'),{code:'booking-state-changed'});
       if(current.status==='accepted'&&!canManageBookingsSession()&&current.acceptedBy!==cur.user.id)throw Object.assign(new Error('NOT_OWNER'),{code:'not-owner'});
       if(current._updated!==b._updated)throw Object.assign(new Error('STATE_CHANGED'),{code:'booking-state-changed'});
+      if(isBossSession()) changes.flexibleHours=!appointmentFitsBusinessHours(
+        current.startTime || changes.time,bookingDurationMins(current)+Number(current.extraMins||0));
       if (current.status === 'accepted' && (current.therapistId || null) !== newThId) {
         const assignee = (newThId && employees.find(e => employeeTherapistId(e) === newThId)) || cur.user;
         return {...current,...changes,acceptedBy:assignee.id,acceptedByName:assignee.name};
