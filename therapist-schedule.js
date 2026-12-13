@@ -151,7 +151,17 @@
   const customerOpen = 10 * 60, customerClose = 22 * 60;
   function fitsCustomerHours(time, duration) {
     const start = parseShiftClock(time);
-    return start !== null && start >= customerOpen && duration > 0 && start + Number(duration) <= customerClose;
+    return start !== null && start >= customerOpen && start <= customerClose &&
+      Number.isInteger(Number(duration)) && duration > 0 && duration <= 1440;
+  }
+  function fullyWithinHours(time, duration) {
+    return fitsCustomerHours(time, duration) && parseShiftClock(time) + Number(duration) <= customerClose;
+  }
+  // Closing shifts may finish a booking that starts by the last intake.
+  // An earlier shift still has to cover the complete service.
+  function onCustomerShift(value, start, end) {
+    return start >= customerOpen && start <= customerClose && end > start &&
+      onShift(value, start, Math.min(end, customerClose));
   }
   const dayMs = 86400000;
   const taipeiOffset = 8 * 3600000;
@@ -266,8 +276,12 @@
       const clamp = minute => Math.min(customerClose, Math.max(customerOpen, minute));
       const shiftStart = row.flexibleHours === true ? clamp(start) : start;
       const shiftEnd = row.flexibleHours === true ? clamp(end) : end;
-      const eligible = roster.filter(t => onShift(month?.[t.id]?.[day],shiftStart,shiftEnd) &&
-        !clockedOutBeforeEnd(clockFor?.(t.id),date,end)).map(t => t.id);
+      const customer = row.custId && row.custId !== 'MANUAL' && !row.flexibleHours && !row.startTime;
+      const eligible = roster.filter(t => {
+        const shift = month?.[t.id]?.[day];
+        const covers = customer ? onCustomerShift(shift,start,end) : onShift(shift,shiftStart,shiftEnd);
+        return covers && !clockedOutBeforeEnd(clockFor?.(t.id),date,end);
+      }).map(t => t.id);
       if (fixed) {
         if (!eligible.includes(primary)) return false;
       } else flexible.push({slot,eligible});
@@ -293,12 +307,12 @@
   // Every allocation on a business day reads and changes the same revision in its
   // booking transaction. Concurrent browser submissions retry with a fresh server query.
   async function guard(current, next, store) {
-    const slot = windowFor(next);
-    if (!slot) return;
     if (!current && next.status === 'new' && next.custId && !fitsCustomerHours(next.time,booking.bookingMinutes(next))) {
       throw Object.assign(new Error('CUSTOMER_HOURS'),{code:'customer-hours',status:409,
-        publicMessage:'客人預約的服務須安排在 10:00 至 22:00 之間。'});
+        publicMessage:'請選擇 10:00 至 22:00 開始的時段，並確認服務總時長。'});
     }
+    const slot = windowFor(next);
+    if (!slot) return;
     const old = windowFor(current);
     if (old && current.status === next.status && current.therapistId === next.therapistId &&
         current.acceptedBy === next.acceptedBy && current.supportId === next.supportId &&
@@ -346,5 +360,5 @@
     }
     for (const [key, revision] of locks) store.bump(key, revision + 1);
   }
-  return {roster, customerOpen, customerClose, fitsCustomerHours, checkAdjacentBedDays, windowFor, conflicts, guard, capacityRows, hasCapacity, onShift, clockedOutBeforeEnd, builtInMonth, parseShiftClock, formatShiftClock, parseShiftRange};
+  return {roster, customerOpen, customerClose, fitsCustomerHours, fullyWithinHours, onCustomerShift, checkAdjacentBedDays, windowFor, conflicts, guard, capacityRows, hasCapacity, onShift, clockedOutBeforeEnd, builtInMonth, parseShiftClock, formatShiftClock, parseShiftRange};
 });

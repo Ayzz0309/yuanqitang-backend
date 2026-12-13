@@ -6,6 +6,43 @@ function correctionButtonHtml(id,label='更正單據'){
   return '<button class="mini-btn primary" style="margin-top:6px" onclick="openBookingCorrection(decodeURIComponent(\''+encoded+'\'))">'+esc(label)+'</button>';
 }
 
+function extraTimeCorrectionButtonHtml(id){
+  const encoded=encodeURIComponent(String(id)).replace(/'/g,'%27');
+  return '<button class="mini-btn primary" style="margin-top:8px;min-height:36px" onclick="openExtraTimeCorrection(decodeURIComponent(\''+encoded+'\'))">修改／取消加時</button>';
+}
+function openExtraTimeCorrection(id){
+  if(!requireBookingManager('修改加時'))return;
+  const b=bookings.find(row=>row.id===id);
+  if(!b||b.status!=='accepted'||b.endTime||!(Number(b.extraMins)>0)){alert('這筆預約已無可修改的加時，請重新整理');return;}
+  const original=JSON.parse(JSON.stringify(b)),extra=Number(b.extraMins),base=BookingCorrection.bookingMinutes(b);
+  correctionDraft={bookingId:id,original,extraOnly:true,requestId:crypto.randomUUID(),
+    fingerprint:BookingCorrection.fingerprint(original),returnFocus:document.activeElement};
+  const modal=correctionModal();
+  document.getElementById('rc-body').innerHTML='<div class="modal-title"><span id="rc-title">修改／取消加時</span><button class="modal-close" onclick="closeBookingCorrection()">✕ 關閉</button></div>'
+    +'<div style="line-height:1.8;margin-bottom:14px"><strong>'+esc(b.name)+'</strong> ・ '+esc(displayBookingDate(b))+' '+esc(b.time)+'<br>'+esc(b.svc)+' '+base+' 分鐘，已加時 '+extra+' 分鐘</div>'
+    +'<div class="fg"><label class="flbl" for="rc-extra">要保留的加時分鐘（0 至 '+(extra-1)+'）</label>'
+    +'<input class="finp" id="rc-extra" type="number" inputmode="numeric" min="0" max="'+(extra-1)+'" step="1" placeholder="輸入要保留的分鐘數" oninput="previewExtraTime()">'
+    +'<button class="sbtn" style="margin-top:8px" onclick="clearExtraTimeDraft()">取消全部加時</button></div>'
+    +'<div id="rc-summary" aria-live="polite" style="padding:12px;background:var(--pu-pale);border-radius:10px;line-height:1.8"></div>'
+    +'<p style="font-size:13px;line-height:1.7">只縮短加時，保留原預約、服務內容與金額。若要更改服務或收費，請使用「更換服務」。</p>'
+    +'<div id="rc-error" role="alert" style="color:var(--red);margin-bottom:10px"></div>'
+    +'<button id="rc-save" class="auth-submit" onclick="saveBookingCorrection()">確認修改加時</button>';
+  previewExtraTime();modal.classList.remove('hidden');
+}
+function clearExtraTimeDraft(){
+  document.getElementById('rc-extra').value='0';previewExtraTime();
+}
+function previewExtraTime(){
+  const b=correctionDraft.original,base=BookingCorrection.bookingMinutes(b),extra=Number(b.extraMins);
+  const minutes=correctionInput().extraMins,valid=Number.isSafeInteger(minutes)&&minutes>=0&&minutes<extra;
+  const button=document.getElementById('rc-save');
+  button.disabled=!valid||!!correctionDraft.saving;
+  button.textContent=correctionDraft.saving?'儲存中…':minutes===0?'確認取消全部加時':'確認修改加時';
+  document.getElementById('rc-summary').textContent=valid
+    ?'加時 '+extra+' → '+minutes+' 分鐘，服務共 '+(base+minutes)+' 分鐘'
+    :'目前共 '+(base+extra)+' 分鐘。請輸入較少的加時分鐘，填 0 可取消全部加時。';
+}
+
 function correctionActor(){return {id:cur.user.id,password:cur.user.pw};}
 function correctionModal(){
   let el=document.getElementById('booking-correction-modal');
@@ -30,8 +67,12 @@ async function openBookingCorrection(id){
   else if(!requireBookingManager('更換服務項目'))return;
   if(!['new','accepted','done'].includes(b.status)){alert('此預約狀態不能改單');return;}
   if(!globalThis.BookingCorrection){alert('改單程式尚未載入，請確認已上傳完整版本後重新整理');return;}
+  const session=cur;
+  let catalog;
+  try{catalog=await getServiceCatalog();}catch(error){alert(error.message);return;}
+  if(session!==cur||!canManageBookingsSession()||correctionDraft)return;
   const original=JSON.parse(JSON.stringify(b));
-  correctionDraft={bookingId:id,original,items:BookingCorrection.itemsFrom(original),requestId:crypto.randomUUID(),
+  correctionDraft={bookingId:id,original,priceRevision:catalog.revision,items:BookingCorrection.itemsFrom(original),requestId:crypto.randomUUID(),
     fingerprint:BookingCorrection.fingerprint(original),returnFocus:document.activeElement};
   const done=b.status==='done',modal=correctionModal();
   document.getElementById('rc-body').innerHTML='<div class="modal-title"><span id="rc-title">'+(done?'更正已完成單據':'更換服務項目')+'</span><button class="modal-close" onclick="closeBookingCorrection()">✕ 關閉</button></div>'
@@ -79,6 +120,11 @@ function chooseCorrectionService(index,key){
 }
 function setCorrectionItem(index,key,value){if(correctionDraft){correctionDraft.items[index][key]=value;updateCorrectionSummary();}}
 function correctionInput(){
+  if(correctionDraft.extraOnly){
+    const value=document.getElementById('rc-extra').value;
+    const extraMins=/^\d+$/.test(value)?Number(value):NaN;
+    return {action:'reduceExtraTime',extraMins,reason:extraMins===0?'取消全部加時':'調減加時分鐘'};
+  }
   return {items:correctionDraft.items,note:document.getElementById('rc-note')?.value||'',reason:document.getElementById('rc-reason')?.value||'',
     discountAmount:document.getElementById('rc-discount')?.value,finalPrice:document.getElementById('rc-final')?.value,releaseCoupon:document.getElementById('rc-release')?.checked===true};
 }
@@ -106,21 +152,25 @@ async function correctionRequest(path,payload){
 async function saveBookingCorrection(){
   const draft=correctionDraft;if(!draft||!canManageBookingsSession())return;
   const action='correction_'+draft.bookingId;if(!beginAction(action))return;
+  draft.saving=true;
   const button=document.getElementById('rc-save');if(button){button.disabled=true;button.textContent='儲存中…';}
   try{
     const input=correctionInput();BookingCorrection.plan(draft.original,input);
     const code=document.getElementById('rc-code')?.value||'';
     if(draft.original.status==='done'&&!code)throw new Error('請輸入店長管理碼');
     const actor=correctionActor();
-    const result=await correctionRequest('/api/admin/correct-booking',{...input,actor,recoveryCode:code,bookingId:draft.bookingId,requestId:draft.requestId,expectedFingerprint:await draft.fingerprint});
+    const result=await correctionRequest('/api/admin/correct-booking',{...input,actor,recoveryCode:code,priceRevision:draft.priceRevision,bookingId:draft.bookingId,requestId:draft.requestId,expectedFingerprint:await draft.fingerprint});
     if(!cur.user||cur.type!=='emp'||cur.user.id!==actor.id)return;
     const index=bookings.findIndex(b=>b.id===draft.bookingId);if(index>=0)bookings[index]=migrateBookingInMemory(result.booking);
     if(result.customer){const c=customers.find(row=>row.id===result.customer.id);if(c)c.coupons=result.customer.coupons;}
     if(correctionDraft===draft)closeBookingCorrection();
+    if(draft.extraOnly&&typeof timerAlertsShown!=='undefined')timerAlertsShown.delete(draft.bookingId);
     renderStaffNav();renderStaffContent();if(typeof startTimerLoop==='function')startTimerLoop();
-    toast(result.alreadyApplied?'這次更正已完成，已載入最新單據':'服務明細、金額與相關紀錄已同步更新','sys','單據更正完成');
-  }catch(error){if(correctionDraft===draft){const el=document.getElementById('rc-error');if(el)el.textContent=error.name==='TimeoutError'?'連線逾時，請先重新整理確認單據，避免重複修改。':error.message||'儲存失敗，原單據已保留';}}
-  finally{endAction(action);if(correctionDraft===draft&&button){button.disabled=false;button.textContent='確認儲存';}}
+    const message=draft.extraOnly?(result.booking.extraMins?'已改為加時 '+result.booking.extraMins+' 分鐘':'已取消全部加時，原預約已保留'):'服務明細、金額與相關紀錄已同步更新';
+    toast(result.alreadyApplied?'這次更正已完成，已載入最新單據':message,'sys','單據更正完成');
+    if(result.bedWarning)alert('加時已縮短，原服務時段仍與同床位其他預約重疊，請確認床位安排。');
+  }catch(error){if(correctionDraft===draft){const el=document.getElementById('rc-error');if(el)el.textContent=error.name==='TimeoutError'?'連線逾時，請先重新整理確認單據，避免重複修改。':error.publicMessage||error.message||'儲存失敗，原單據已保留';}}
+  finally{endAction(action);draft.saving=false;if(correctionDraft===draft&&button){if(draft.extraOnly)previewExtraTime();else{button.disabled=false;button.textContent='確認儲存';}}}
 }
 async function loadBookingCorrectionHistory(){
   const draft=correctionDraft;if(!draft||!requireBoss('查看修改紀錄')||!beginAction('correction-history'))return;
@@ -129,7 +179,8 @@ async function loadBookingCorrectionHistory(){
     const result=await correctionRequest('/api/admin/booking-corrections',{actor:correctionActor(),recoveryCode:code,bookingId:draft.bookingId});
     if(correctionDraft!==draft)return;
     const el=document.getElementById('rc-history');
-    el.innerHTML=result.history.length?result.history.map(log=>'<div style="padding:10px 0;border-top:1px solid var(--border);font-size:11px;line-height:1.8"><strong>第 '+log.revision+' 次 ・ '+esc(log.byName)+'</strong><br>'+esc(new Date(log.at).toLocaleString('zh-TW',{timeZone:'Asia/Taipei'}))+'<br>原因：'+esc(log.reason)+'<br>原：'+esc(log.before.svc)+' '+esc(log.before.durationMinutes)+'分／實收 '+esc(log.before.finalPrice==null?'未切單':log.before.finalPrice)+'<br>新：'+esc(log.after.svc)+' '+esc(log.after.durationMinutes)+'分／實收 '+esc(log.after.finalPrice==null?'未切單':log.after.finalPrice)+'</div>').join(''):'<div style="font-size:12px;color:var(--text3)">這筆單據尚無本版的修改紀錄。</div>';
+    const describe=entry=>esc(entry.svc)+' '+esc(entry.durationMinutes)+'分／加時 '+Number(entry.extraMins||0)+'分／實收 '+esc(entry.finalPrice==null?'未切單':entry.finalPrice);
+    el.innerHTML=result.history.length?result.history.map(log=>'<div style="padding:10px 0;border-top:1px solid var(--border);font-size:11px;line-height:1.8"><strong>第 '+log.revision+' 次 ・ '+esc(log.byName)+'</strong><br>'+esc(new Date(log.at).toLocaleString('zh-TW',{timeZone:'Asia/Taipei'}))+'<br>原因：'+esc(log.reason)+'<br>原：'+describe(log.before)+'<br>新：'+describe(log.after)+'</div>').join(''):'<div style="font-size:12px;color:var(--text3)">這筆單據尚無本版的修改紀錄。</div>';
   }catch(error){if(correctionDraft===draft)document.getElementById('rc-error').textContent=error.message;}
   finally{endAction('correction-history');}
 }

@@ -78,6 +78,48 @@ test('registered old customers without phones can log in by unique name; history
   assert.equal((await f.service.login({ kind: 'customer', account: '舊會員', password: 'test-old-only' })).account.id, 'OLD');
   await assert.rejects(f.service.login({ kind: 'customer', account: '現場客人', password: 'anything' }), error => error.status === 401);
 });
+test('simultaneous registrations with local and international phone formats create one account and one binding', async () => {
+  const { db, service } = fixture();
+  const input = { name:'測試註冊', phone:'0922111222', password:'test-new-registration' };
+  const results = await Promise.allSettled([service.registerCustomer(input),
+    service.registerCustomer({ ...input, phone:'＋８８６ 922-111-222' })]);
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(results.find(result => result.status === 'rejected').reason.message, 'ALREADY_REGISTERED');
+  const created = results.find(result => result.status === 'fulfilled').value;
+  assert.equal(created.isNewMembership, true);
+  assert.ok(!JSON.stringify(created).includes(input.password));
+  assert.equal(created.account.phone, input.phone);
+  assert.equal(created.account.phoneVerified, false);
+  assert.equal([...db.records.keys()].filter(path => path.startsWith('customers/')).length, 3);
+  const bindings = [...db.records].filter(([key]) => key.startsWith('phoneBindings/'));
+  assert.equal(bindings.length, 1);
+  assert.equal(bindings[0][1].customerId, created.account.id);
+  const login = await service.login({ kind:'customer', account:'+886-922111222', password:input.password });
+  assert.equal(login.account.id, created.account.id);
+});
+test('registration never resets credentials or guesses between ambiguous or mismatched onsite records', async () => {
+  const { db, service } = fixture({ 'customers/DUP':{ name:'現場客人', phone:'+886 987654321' },
+    'customers/M1':{ name:'王先生', phone:'0911111111', accountType:'manual', pw:'' } });
+  const before = structuredClone(db.records);
+  for (const [phone, name, error] of [
+    ['+886 912-345-678', customer.name, 'ALREADY_REGISTERED'],
+    ['0987654321', '現場客人', 'ACCOUNT_AMBIGUOUS'],
+    ['0911111111', '林先生', 'ONSITE_MISMATCH']
+  ]) await assert.rejects(service.registerCustomer({ phone, name, password:'test-register' }), { message:error });
+  assert.deepEqual(db.records, before);
+});
+test('first signup of a matching onsite member preserves their wallet, history, and existing membership date', async () => {
+  const old = { name:'林先生', phone:'0911-222-333', pw:'', accountType:'manual', isMember:true, memberSince:'2026-01-02',
+    coupons:[{ id:'OLD', status:'used' }], bookCount:7, lineId:'original' };
+  const { db, service } = fixture({ 'customers/M1':old });
+  const result = await service.registerCustomer({ phone:'0911222333', name:old.name, password:'test-onsite', role:'boss' });
+  assert.equal(result.isNewMembership, false);
+  assert.equal(result.account.id, 'M1');
+  const after = db.records.get('customers/M1');
+  for (const key of ['memberSince', 'coupons', 'bookCount', 'lineId']) assert.deepEqual(after[key], old[key]);
+  assert.equal(after.role, undefined);
+  assert.equal((await service.login({ kind:'customer', account:old.phone, password:'test-onsite' })).account.id, 'M1');
+});
 test('customer password reset preserves coupons, membership, bookings and receipts, invalidates the old password and audits no secrets', async () => {
   const f = fixture(), before = structuredClone(f.db.records.get('customers/C1'));
   const bookingBefore = structuredClone(f.db.records.get('bookings/B1'));
@@ -142,6 +184,9 @@ test('HTTP login, reset and recovery routes enforce permissions and suppress int
   const url = 'http://127.0.0.1:' + server.address().port;
   const post = (path, body) => fetch(url + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   try {
+    const signup = await post('/api/register/customer', { name:'註冊測試', phone:'0922333444', password:'test-register-http' });
+    assert.equal(signup.status, 200); assert.equal(signup.headers.get('cache-control'), 'no-store');
+    assert.ok(!JSON.stringify(await signup.json()).includes('test-register-http'));
     const login = await post('/api/auth/login', { kind: 'employee', account: employee.id, password: employee.pw });
     assert.equal(login.status, 200); assert.equal(login.headers.get('cache-control'), 'no-store');
     const data = await login.json(); assert.equal(data.account.id, employee.id); assert.ok(!('pw' in data.account));

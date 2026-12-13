@@ -10,6 +10,39 @@ function source(name) {
   const match = new RegExp('^(?:async )?function ' + name + '\\(', 'm').exec(html);
   assert.ok(match); return html.slice(match.index, html.indexOf('\n}', match.index) + 2);
 }
+test('a first-page signup does not rely on a customers cache and a double tap awards vouchers once', async () => {
+  const fields = { 'rc-name':'測試', 'rc-phone':'+886 923 456 789', 'rc-line':'', 'rc-pw':'test-signup', 'rc-promo':'TEST', 'rc-err':'' };
+  const nodes = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, { value, classList:{ add() {} } }]));
+  let locked = false, requests = 0, welcomes = 0, claims = 0, entries = 0;
+  const context = vm.createContext({
+    document:{getElementById:id=>nodes[id], querySelector:()=>null}, cleanText:String, customerPhoneKey:()=> '0923456789',
+    beginAction:()=> !locked && (locked = true), endAction:()=>{locked = false;}, toast(){}, enterApp(){ entries++; },
+    accountSupportRequest:async(path, data)=>{
+      requests++;
+      assert.equal(path, '/api/register/customer'); assert.equal(data.phone, '0923456789');
+      return {account:{id:'C2', name:fields['rc-name'], coupons:[]}, isNewMembership:true};
+    },
+    claimWelcomeCouponForMember:async()=>{welcomes++;return {coupon:{id:'W'}};},
+    claimCouponForCustomer:async()=>{claims++;return {id:'P'};}
+  });
+  vm.runInContext(source('regCust'), context);
+  await Promise.all([context.regCust(), context.regCust()]);
+  assert.deepEqual([requests, welcomes, claims, entries], [1,1,1,1]);
+  assert.equal(context.cur.user.coupons.length, 2);
+  assert.equal(nodes['rc-pw'].value, ''); assert.equal(locked, false);
+});
+test('a customer can read the specific login error until the next attempt', async () => {
+  const errors = new Set(), error = {classList:{add:()=>errors.clear(),remove:()=>errors.add(error.textContent)}};
+  const nodes = {'lc-err':error, 'lc-phone':{value:'0923456789'}, 'lc-pw':{value:'test-password'}};
+  const context = vm.createContext({
+    document:{getElementById:id=>nodes[id], querySelector:()=>null}, cleanText:String, beginAction:()=>true,
+    endAction(){}, enterApp(){}, setTimeout:callback=>callback(), accountSupportRequest:async()=>{throw new Error('請聯絡店長核對');}
+  });
+  for (const name of ['showErr','loginCust']) vm.runInContext(source(name), context);
+  await context.loginCust(); assert.ok(errors.has('請聯絡店長核對'));
+  context.accountSupportRequest=async()=>({account:{id:'C1'}});
+  await context.loginCust(); assert.equal(errors.size, 0); assert.equal(nodes['lc-pw'].value, '');
+});
 test('employee forgot-password help defaults to employee instructions rather than the boss recovery form', () => {
   const states = new Map();
   const nodes = Object.fromEntries(['fp-id', 'fp-code', 'fp-newpw', 'fp-newpw2', 'fp-err', 'forgot-employee-help', 'forgot-step1', 'forgot-description', 'forgot-modal'].map(id => [id, {
