@@ -334,10 +334,12 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
 
   <!-- Firebase SDK -->
   <script src="service-catalog.js?v=2.1.10"></script>
-<script src="booking-correction.js?v=2.1.10"></script>
-<script src="therapist-schedule.js?v=20261211-HOURS"></script>
-<script defer src="booking-correction-ui.js?v=2.1.10"></script>
+<script src="booking-correction.js?v=2.1.13"></script>
+<script src="therapist-schedule.js?v=2.1.13"></script>
+<script defer src="booking-correction-ui.js?v=2.1.13"></script>
 <script defer src="account-support-ui.js?v=2.1.10"></script>
+<script defer src="service-prices-client.js?v=2.1.13"></script>
+<script defer src="service-prices-ui.js?v=2.1.13"></script>
 <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-app.js";
     import { getFirestore, doc, setDoc, getDoc, collection, getDocs, getDocsFromServer, query, where, onSnapshot, deleteDoc, updateDoc, serverTimestamp, runTransaction } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
@@ -487,7 +489,7 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
 
     </div>
     <footer class="studio-contact">
-      <div><span>預約時段</span><strong>10:00–22:00</strong><small>依當日師傅班表開放</small></div>
+      <div><span>可預約開始時間</span><strong>10:00–22:00</strong><small>依當日師傅班表開放</small></div>
       <a href="tel:0987450468" aria-label="致電元氣堂 0987-450-468"><span>聯絡元氣堂</span><strong>0987-450-468</strong></a>
     </footer>
     </section>
@@ -568,7 +570,7 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
     </div>
     <div class="cg" id="cal-grid"></div>
     <div style="margin-top:1rem;font-size:11px;font-weight:700;color:var(--pu);letter-spacing:1px;margin-bottom:2px;">選擇時段</div>
-    <div style="font-size:11px;color:var(--text3);margin-bottom:0.5rem;">可選範圍 10:00–22:00，實際時段依當日師傅班表顯示</div>
+    <div style="font-size:11px;color:var(--text3);margin-bottom:0.5rem;">可選開始時間為 10:00–22:00，依當日師傅班表與空床開放。</div>
     <div class="tgrid" id="tgrid"></div>
     <button class="pbtn" id="cs2-btn" style="margin-top:1rem" disabled onclick="cGoStep('2c')">確認時段，選床位 →</button>
     <button class="sbtn" onclick="cGoStep(1)">← 返回</button>
@@ -807,7 +809,7 @@ async function reserveBedSlot(b, options={}){
 async function prepareEditedBeds(tx, d, f, old, next, force){
   const key = b => b.bed ? bookingDateKey(b) + '_bed' + b.bed : '';
   const before = key(old), after = key(next);
-  if (before === after && old.time === next.time) return null;
+  if (before === after && old.time === next.time && Number(old.extraMins||0) === Number(next.extraMins||0)) return null;
   const writes = [];
   for (const name of new Set([before, after].filter(Boolean))) {
     const ref = f.doc(d, 'bedLocks', name);
@@ -1083,7 +1085,15 @@ function bookingInterval(b){
 function findBedConflicts({dateKey,time,durationMinutes,bed,excludeId}){
   if(!dateKey||!time||!bed) return [];
   const start=timeToMinutes(time), end=start+(Number(durationMinutes)||60)+bedBuffer;
-  return bookings.filter(b=>b.id!==excludeId && isActiveBooking(b) && Number(b.bed)===Number(bed) && bookingDateKey(b)===dateKey).filter(b=>{ const x=bookingInterval(b); return intervalsOverlap(start,end,x.start,x.end); });
+  const day=Date.parse(dateKey+'T00:00:00Z');
+  return bookings.filter(b=>{
+    if(b.id===excludeId||!isActiveBooking(b)||Number(b.bed)!==Number(bed))return false;
+    const otherDay=bookingDateKey(b);
+    const offset=otherDay===dateKey?0:(Date.parse(otherDay+'T00:00:00Z')-day)/60000;
+    if(!Number.isFinite(offset)||offset>=end||offset+2880+bedBuffer<=start)return false;
+    const x=bookingInterval(b);
+    return intervalsOverlap(start,end,x.start+offset,x.end+offset);
+  });
 }
 function isTimePast(dateKey,time,leadMinutes=0){
   if(!dateKey||!time) return false;
@@ -1307,7 +1317,7 @@ function updateAuthForms(){
 function showErr(id,msg){
   const el=document.getElementById(id);
   el.textContent=msg; el.classList.remove('hidden');
-  setTimeout(()=>el.classList.add('hidden'),3000);
+  if(id!=='lc-err' && id!=='rc-err')setTimeout(()=>el.classList.add('hidden'),3000);
 }
 
 async function loginCust(){
@@ -1315,12 +1325,13 @@ async function loginCust(){
   const pw=document.getElementById('lc-pw').value;
   if(!account||!pw){showErr('lc-err','請輸入手機號碼／舊會員姓名與密碼');return;}
   if(!beginAction('login_customer'))return;
+  document.getElementById('lc-err').classList.add('hidden');
   const btn=document.querySelector('#form-login-cust .auth-submit');
   if(btn){btn.disabled=true;btn.textContent='登入中…';}
   try{
     const result=await accountSupportRequest('/api/auth/login',{kind:'customer',account,password:pw});
     cur={type:'cust',user:{...result.account,pw}};document.getElementById('lc-pw').value='';enterApp();
-  }catch(e){showErr('lc-err',e.message||'登入連線失敗，請確認網路後再試');}
+  }catch(e){showErr('lc-err',e.name==='TypeError'?'登入連線失敗，請確認網路後再試':e.message||'登入失敗，請稍後再試');}
   finally{endAction('login_customer');if(btn){btn.disabled=false;btn.textContent='客人登入';}}
 }
 async function loginEmp(){
@@ -1344,35 +1355,44 @@ async function regCust(){
   const promoInput=(document.getElementById('rc-promo')||{}).value||'';
   if(!name||!phone||!pw){showErr('rc-err','請填寫所有必填欄位');return;}
   if(!/^09\d{8}$/.test(customerPhoneKey(phone))){showErr('rc-err','請輸入正確的 10 碼手機號碼');return;}
-  if(pw.length<6){showErr('rc-err','密碼至少6位');return;}
-  const existing=customers.find(c=>customerPhoneKey(c.phone)===customerPhoneKey(phone));
-  if(existing&&existing.pw){showErr('rc-err','此手機號碼已註冊');return;}
-  const existingBefore=existing?{...existing}:null;
-  const isNewMembership=!(existingBefore&&existingBefore.isMember===true);
-  const id=existing?existing.id:'C'+Date.now().toString(36).toUpperCase();
-  const registeredAt=new Date().toISOString();
-  const u={...(existing||{}),id,name,phone:customerPhoneKey(phone),pw,lineId:line||((existing&&existing.lineId)||''),coupons:Array.isArray(existing&&existing.coupons)?existing.coupons:[],createdAt:(existing&&existing.createdAt)||registeredAt,registeredAt,accountType:'registered',isMember:true,memberSince:(existingBefore&&existingBefore.isMember&&existingBefore.memberSince)||registeredAt,phoneVerified:!!(existing&&existing.phoneVerified)};
-  if(existing)Object.assign(existing,u);else customers.push(u);
-  try{ await saveCustomer(u); }catch(e){ if(existing&&existingBefore){Object.keys(existing).forEach(key=>delete existing[key]);Object.assign(existing,existingBefore);}else customers.pop();showErr('rc-err','帳號儲存失敗，請確認網路後再試'); return; }
-  let promoMsg='',promoError='',welcomeError='';
-  if(isNewMembership){
+  if(pw.length<6||pw.length>128){showErr('rc-err','請設定 6–128 位密碼');return;}
+  if(!beginAction('register_customer'))return;
+  document.getElementById('rc-err').classList.add('hidden');
+  const btn=document.querySelector('#form-reg-cust .auth-submit');
+  if(btn){btn.disabled=true;btn.textContent='註冊中…';}
+  try{
+    let result;
     try{
-      const welcomeResult=await claimWelcomeCouponForMember(u),welcome=welcomeResult.coupon;
-      if(welcome){u.coupons=(u.coupons||[]).some(item=>item&&item.id===welcome.id)?u.coupons:[...(u.coupons||[]),welcome];promoMsg='，新會員「頌缽音波課程 9 折體驗券」已自動存入優惠券區';}
-      else if(welcomeResult.alreadyIssued)promoMsg='，此手機先前已領取過新會員體驗券';
-    }catch(e){welcomeError=e.message||'新會員體驗券暫時無法發送';}
+      result=await accountSupportRequest('/api/register/customer',{name,phone:customerPhoneKey(phone),lineId:line,password:pw});
+    }catch(e){
+      showErr('rc-err',e.name==='TypeError'?'註冊連線失敗，請先嘗試登入或稍後再試':e.message||'註冊失敗，請稍後再試');
+      return;
+    }
+    const u={...result.account,pw},isNewMembership=result.isNewMembership;
+    document.getElementById('rc-pw').value='';
+    let promoMsg='',promoError='',welcomeError='';
+    if(isNewMembership){
+      try{
+        const welcomeResult=await claimWelcomeCouponForMember(u),welcome=welcomeResult.coupon;
+        if(welcome){u.coupons=(u.coupons||[]).some(item=>item&&item.id===welcome.id)?u.coupons:[...(u.coupons||[]),welcome];promoMsg='，新會員「頌缽音波課程 9 折體驗券」已自動存入優惠券區';}
+        else if(welcomeResult.alreadyIssued)promoMsg='，此手機先前已領取過新會員體驗券';
+      }catch(e){welcomeError=e.message||'新會員體驗券暫時無法發送';}
+    }
+    if(promoInput){
+      try{
+        const coupon=await claimCouponForCustomer(u,promoInput);
+        u.coupons=[...(u.coupons||[]),coupon];
+        promoMsg='，優惠券「'+(coupon.name||coupon.desc||coupon.code)+'」已領取';
+      }catch(e){promoError=e.message||'優惠碼無效';}
+    }
+    cur={type:'cust',user:u};
+    toast(`歡迎加入元氣堂！${name}，帳號建立成功 🎉${promoMsg}`,'sys');
+    enterApp();
+    if(welcomeError||promoError)setTimeout(()=>alert('帳號已建立，但'+[welcomeError,promoError].filter(Boolean).join('；')+'。\n請聯絡店家協助確認優惠券。'),300);
+  }finally{
+    endAction('register_customer');
+    if(btn){btn.disabled=false;btn.textContent='完成註冊';}
   }
-  if(promoInput){
-    try{
-      const coupon=await claimCouponForCustomer(u,promoInput);
-      u.coupons=[...(u.coupons||[]),coupon];
-      promoMsg='，優惠券「'+(coupon.name||coupon.desc||coupon.code)+'」已領取';
-    }catch(e){promoError=e.message||'優惠碼無效';}
-  }
-  cur={type:'cust',user:u};
-  toast(`歡迎加入元氣堂！${name}，帳號建立成功 🎉${promoMsg}`,'sys');
-  enterApp();
-  if(welcomeError||promoError)setTimeout(()=>alert('帳號已建立，但'+[welcomeError,promoError].filter(Boolean).join('；')+'。\n請聯絡店家協助確認優惠券。'),300);
 }
 async function regEmp(){
   const name=cleanText(document.getElementById('re-name').value,80);
@@ -1527,7 +1547,8 @@ function enterApp(){
     }
   }
 
-  loadAllData().then(function(){ showApp(); }).catch(function(err){
+  const loadPrices=getServiceCatalog().catch(error=>toast(error.message,'sys','價目表尚未更新'));
+  Promise.all([loadAllData(),loadPrices]).then(function(){ showApp(); }).catch(function(err){
     console.error('Firebase 載入失敗:', err);
     var fbld2 = document.getElementById('fb-loading');
     if(fbld2){ fbld2.onclick=function(){fbld2.remove(); showApp();}; }
@@ -1536,6 +1557,7 @@ function enterApp(){
 }
 
 function logout(){
+  document.getElementById('price-editor')?.remove();
   if(typeof closeAccountSupport==='function')closeAccountSupport();
   if(typeof closeForgotModal==='function')closeForgotModal();
   if(typeof closeBookingCorrection==='function')closeBookingCorrection();
@@ -1624,13 +1646,13 @@ function isTherapistWorking(therapistId,dateStr,timeStr){
   if(!sched) return false;
   const start=timeToMinutes(timeStr);
   const end=start+selectedTotalDuration();
-  return TherapistSchedule.onShift(sched[p.d],start,end) && !TherapistSchedule.clockedOutBeforeEnd(therapistClock[therapistId],p.key,end);
+  return TherapistSchedule.onCustomerShift(sched[p.d],start,end) && !TherapistSchedule.clockedOutBeforeEnd(therapistClock[therapistId],p.key,end);
 }
 function staffBusy(candidate){
   return TherapistSchedule.conflicts(candidate, bookings, id => employees.find(e => e.id === id));
 }
 function requestedStaffBusy(id, dateKey, time){
-  const candidate={status:'new',therapistId:id,dateKey,time,durationMinutes:selectedTotalDuration()};
+  const candidate={status:'new',custId:'preview',therapistId:id,dateKey,time,durationMinutes:selectedTotalDuration()};
   const employeeFor=key=>employees.find(e=>e.id===key);
   if(TherapistSchedule.conflicts(candidate,bookings,employeeFor)) return true;
   const rows=TherapistSchedule.capacityRows(candidate,bookings);
@@ -1690,9 +1712,9 @@ function renderSvcs(){
     const isSel = !!entry;
     return `<div class="svc-item ${isSel?'sel':''}" onclick="selSvc(${s.id})">
       <div class="svc-chk">${isSel?'✓':''}</div>
-      <div class="svc-name">${s.name}</div>
-      ${s.sub?`<div class="svc-sub">${s.sub}</div>`:''}
-      <div class="price-chips">${s.prices.map((p,i)=>`<div class="pchip ${entry&&entry.selectedPrice&&entry.selectedPrice.p===p.p?'sel':''}" onclick="selPrice(event,${s.id},${i})">${p.l} ／ $${p.p}</div>`).join('')}</div>
+      <div class="svc-name">${esc(s.name)}</div>
+      ${s.sub?`<div class="svc-sub">${esc(s.sub)}</div>`:''}
+      <div class="price-chips">${s.prices.map((p,i)=>`<div class="pchip ${entry&&entry.selectedPrice&&entry.selectedPrice.p===p.p&&entry.selectedPrice.l===p.l?'sel':''}" onclick="selPrice(event,${s.id},${i})">${esc(p.l)} ／ $${Number(p.p)}</div>`).join('')}</div>
     </div>`;
   }).join('');
 }
@@ -1767,29 +1789,35 @@ function pickD(d){
   document.getElementById('cs2-btn').disabled=true;
   renderCal(); renderTimes();
 }
+function serviceEndLabel(time,duration){
+  const end=timeToMinutes(time)+duration;
+  const days=Math.floor(end/1440), clock=end%1440;
+  return (days===1?'隔日 ':days>1?'第 '+(days+1)+' 天 ':'')+TherapistSchedule.formatShiftClock(clock);
+}
 function renderTimes(){
-  const allSlots=[];
-  for(let mins=TherapistSchedule.customerOpen;mins<TherapistSchedule.customerClose;mins+=10) allSlots.push(pad2(Math.floor(mins/60))+':'+pad2(mins%60));
   const dateKey=bookState.date?formatDateKey(bookState.calY,bookState.calM+1,bookState.date):'';
   const duration=selectedTotalDuration();
-  if(bookState.time && !anyTherapistWorking(dateKey,bookState.time)){
-    bookState.time=null; bookState.bed=null; bookState.therapist='none';
-    document.getElementById('cs2-btn').disabled=true;
+  const slots=[];
+  for(let mins=TherapistSchedule.customerOpen;mins<=TherapistSchedule.customerClose;mins+=10){
+    const time=TherapistSchedule.formatShiftClock(mins);
+    let reason='';
+    if(isTimePast(dateKey,time,0))reason='已過時間';
+    else if(!appointmentFitsBusinessHours(time,duration))reason='請縮短服務總時長';
+    else if(dateKey&&!anyTherapistWorking(dateKey,time))reason='沒有可安排的師傅';
+    else if(dateKey&&[1,2,3].every(bed=>findBedConflicts({dateKey,time,durationMinutes:duration,bed}).length))reason='床位已滿';
+    slots.push({time,reason});
   }
+  if(!dateKey||!slots.some(s=>s.time===bookState.time&&!s.reason)){
+    bookState.time=null; bookState.bed=null; bookState.therapist='none';
+  }
+  document.getElementById('cs2-btn').disabled=!bookState.time;
+  const until=bookState.time?'，預計 '+serviceEndLabel(bookState.time,duration)+' 結束':'';
   document.getElementById('tgrid').innerHTML=`
     <div style="grid-column:1/-1">
-      <label class="flbl" for="time-select">選擇時間</label>
-      <select class="finp" id="time-select" onchange="pickT(this.value)">
-        <option value="">-- 請選擇時段 --</option>
-        ${allSlots.map(t=>{
-          const past=isTimePast(dateKey,t,0);
-          const outsideHours=!appointmentFitsBusinessHours(t,duration);
-          const noStaff=!!dateKey&&!anyTherapistWorking(dateKey,t);
-          const allBusy=[1,2,3].every(bed=>findBedConflicts({dateKey,time:t,durationMinutes:duration,bed}).length>0);
-          const disabled=past||outsideHours||noStaff||allBusy;
-          const note=past?'（已過時間）':outsideHours?'（服務時間超出營業時段）':noStaff?'（沒有可安排的師傅）':allBusy?'（床位已滿）':'';
-          return `<option value="${t}" ${bookState.time===t?'selected':''} ${disabled?'disabled':''}>${t} ${note}</option>`;
-        }).join('')}
+      <label class="flbl" for="time-select">開始時間（服務共 ${duration} 分鐘${until}）</label>
+      <select class="finp" id="time-select" onchange="pickT(this.value)" ${dateKey?'':'disabled'}>
+        <option value="">${dateKey?'-- 請選擇時段 --':'請先選擇日期'}</option>
+        ${slots.map(({time,reason})=>`<option value="${time}" ${bookState.time===time?'selected':''} ${reason?'disabled':''}>${time}${reason?'（'+reason+'）':''}</option>`).join('')}
       </select>
     </div>`;
 }
@@ -1818,6 +1846,8 @@ function showStep(n){
     if(d) d.className='sd '+(i<cur?'done':i===cur?'act':'pend');
     if(i<6){const l=document.getElementById('sl'+i);if(l)l.className='sl'+(i<cur?' done':'');}
   }
+  if(n===2){renderCal();renderTimes();}
+  if(n===1)renderSvcs();
   if(n==='2c') renderBeds();
   if(n==='2b') renderTherapists();
   if(n===4) renderSummary();
@@ -1956,7 +1986,7 @@ function renderSummary(){
   document.getElementById('sum-box').innerHTML=`
     <div class="sum-row"><span class="sum-lbl">服務項目</span><span>${svcHtml||'未選'}</span></div>
     <div class="sum-row"><span class="sum-lbl">日期</span><span>${dateStr}</span></div>
-    <div class="sum-row"><span class="sum-lbl">時段</span><span>${bookState.time||''}</span></div>
+    <div class="sum-row"><span class="sum-lbl">預計時段</span><span>${esc(bookState.time)}–${serviceEndLabel(bookState.time,totalDuration)}</span></div>
     <div class="sum-row"><span class="sum-lbl">姓名</span><span>${esc(cur.user.name)}</span></div>
     <div class="sum-row"><span class="sum-lbl">電話</span><span>${esc(cur.user.phone)}</span></div>
     <div class="sum-row"><span class="sum-lbl">床位</span><span>${bookState.bed ? bookState.bed+'號床' : '未選擇'}</span></div>
@@ -1976,6 +2006,7 @@ async function submitBook(){
     const dateDisplay=(bookState.calM+1)+'/'+bookState.date;
     const svcs=bookState.svcs||[bookState.svc?{...bookState.svc,selectedPrice:bookState.price}:null].filter(Boolean);
     if(!svcs.length||svcs.some(sv=>!sv.selectedPrice)||!bookState.date||!bookState.time||!bookState.bed){ alert('預約資料不完整，請重新確認服務項目、日期、時間與床位'); return; }
+    if(!await verifyBookingPrices(svcs))return;
     const svcName=svcs.map(sv=>sv.name).join(' ＋ ');
     const durationMinutes=svcs.reduce((s,sv)=>s+selectedSvcDurationMinutes(sv),0)||60;
     const svcDur=durationMinutes+'分';
@@ -1983,7 +2014,7 @@ async function submitBook(){
     const selectedCoupon=selectedBookingCoupon();
     if(bookState.couponId){const usable=selectedCoupon?couponUsableForBooking(selectedCoupon,svcPrice,dateKey,cur.user.id,svcs):{ok:false,message:'找不到所選優惠券'};if(!usable.ok){alert(usable.message||'此優惠券目前無法使用');renderSummary();return;}}
     if(isTimePast(dateKey,bookState.time,0)){ alert('這個時段已經過了，請重新選擇時間'); return; }
-    if(!appointmentFitsBusinessHours(bookState.time,durationMinutes)){ alert('所選服務的總時間會超出營業時段，請調整開始時間或服務項目'); return; }
+    if(!appointmentFitsBusinessHours(bookState.time,durationMinutes)){ alert('請選擇 10:00 至 22:00 開始的時段，並確認服務總時長。'); return; }
     if(!anyTherapistWorking(dateKey,bookState.time)){alert('此時段沒有可安排的師傅，請重新選擇時間');pickT('');showStep(2);return;}
     if(bookState.therapist!=='none'&&!isTherapistWorking(bookState.therapist,dateKey,bookState.time)){alert('指定師傅在此時段沒有上班，請重新選擇');return;}
     if(bookState.therapist!=='none' && requestedStaffBusy(bookState.therapist,dateKey,bookState.time)){
@@ -2019,6 +2050,7 @@ async function submitBook(){
 function resetBook(){
   bookState={step:1,svc:null,price:null,svcs:[],date:null,time:null,therapist:'none',bed:null,couponId:null,calY:new Date().getFullYear(),calM:new Date().getMonth(),catFilter:'all'};
   initCustApp();
+  refreshBookingPrices();
 }
 
 // ===== STAFF APP =====
@@ -2038,7 +2070,7 @@ function initStaffApp(){
 }
 
 const STAFF_TABS=new Set(['pending','accepted','schedule','timeline','today']);
-const BOSS_ONLY_TABS=new Set(['linelog','stats','customers','coupons','liveboard','employees','holidays']);
+const BOSS_ONLY_TABS=new Set(['linelog','stats','customers','coupons','liveboard','employees','holidays','prices']);
 function isBossSession(){return !!(cur&&cur.type==='emp'&&cur.user&&cur.user.role==='boss');}
 function isManagerSession(){return !!(cur&&cur.type==='emp'&&cur.user&&cur.user.role==='manager');}
 function canManageBookingsSession(){return isBossSession()||isManagerSession();}
@@ -2058,7 +2090,7 @@ function renderStaffNav(){
     {k:'today',l:'今日'},
   ];
   if(canManageBookings)tabs.push({k:'manual',l:'手動預約'});
-  if(isBoss) tabs.push({k:'linelog',l:'LINE'},{k:'stats',l:'報表'},{k:'customers',l:'客人'},{k:'coupons',l:'優惠券'},{k:'liveboard',l:'服務看板'},{k:'employees',l:'員工'},{k:'holidays',l:'公休'});
+  if(isBoss) tabs.push({k:'prices',l:'價目表'},{k:'linelog',l:'LINE'},{k:'stats',l:'報表'},{k:'customers',l:'客人'},{k:'coupons',l:'優惠券'},{k:'liveboard',l:'服務看板'},{k:'employees',l:'員工'},{k:'holidays',l:'公休'});
   const buttons=tabs.map(t=>`
     <button class="snav-btn ${staffTab===t.k?'act':''}" aria-pressed="${staffTab===t.k}" onclick="swStaffTab('${t.k}')">${t.l}${t.dot?'<span class="ndot"></span>':''}</button>`).join('');
   const nav=document.getElementById('staff-nav');
@@ -2100,6 +2132,8 @@ function renderStaffContent(){
     html=renderTimeline();
   } else if(staffTab==='manual'){
     html=renderManualBook();
+  } else if(staffTab==='prices'&&isBoss){
+    html=renderPriceEditor();
   } else if(staffTab==='linelog'){
     html=renderLineLog();
   } else if(staffTab==='stats'){
@@ -2116,6 +2150,7 @@ function renderStaffContent(){
     html=renderHolidays();
   }
   document.getElementById('staff-content').innerHTML=html;
+  if(staffTab==='manual') refreshManualPrices(document.getElementById('mb-svc'));
   if(staffTab==='holidays') setTimeout(renderHolidayChips, 50);
   if(staffTab==='coupons') setTimeout(toggleCouponServiceSelector, 0);
   if(staffTab==='schedule'){
@@ -2271,6 +2306,7 @@ function bCard(b){
       <input id="add-time-inp-${b.id}" type="number" placeholder="自訂分鐘" style="width:90px;border:1px solid var(--border);border-radius:8px;padding:6px 8px;font-size:16px;font-family:inherit">
       <button onclick="addTimeCustom('${b.id}')" style="padding:5px 10px;border-radius:8px;background:var(--pu-pale);color:var(--pu);border:1px solid var(--pu-mid);font-size:11px;cursor:pointer;font-family:inherit">確認</button>
     </div>
+    ${canManageBookings && Number(b.extraMins)>0 ? extraTimeCorrectionButtonHtml(b.id) : ''}
   </div>` : '';
 
   const editBtn = canManageBookings?`<button class="abtn" style="background:var(--pu-pale);color:var(--pu);border:1px solid var(--pu-mid);font-size:12px" onclick="openEditBooking('${b.id}')">✏️ 修改資料</button>${correctionButtonHtml(b.id,'更換服務')}`:'';
@@ -2434,6 +2470,7 @@ function custNav(tab, el){
       if(i<6){const l=document.getElementById('sl'+i);if(l)l.className='sl';}
     }
     renderSvcs();
+    refreshBookingPrices();
     document.getElementById('cs1-btn').disabled=true;
   }
 }
@@ -3003,7 +3040,7 @@ let manualState = {svc:null,price:null,date:'',time:'',bed:null,therapist:'none'
 function renderManualBook(){
   if(!canManageBookingsSession())return '<div class="empty"><div class="empty-ico">🔒</div>手動預約僅限店長與管理人員使用</div>';
   const isBoss=isBossSession(),canManage=canManageBookingsSession(),myTid=employeeTherapistId(cur.user),myT=THERAPISTS.find(t=>t.id===myTid);
-  const customSvcEditor=isBoss?`<button type="button" onclick="showAddSvcForm()" style="width:100%;margin-top:6px;padding:8px;border-radius:8px;border:1.5px dashed var(--pu-mid);background:var(--pu-pale);color:var(--pu);font-size:13px;cursor:pointer;font-family:inherit">＋ 新增自訂服務</button>
+  const customSvcEditor=isBoss?`<button type="button" onclick="showAddSvcForm()" style="width:100%;margin-top:6px;padding:8px;border-radius:8px;border:1.5px dashed var(--pu-mid);background:var(--pu-pale);color:var(--pu);font-size:13px;cursor:pointer;font-family:inherit">＋ 新增自訂服務（限店內使用）</button><small>客人可選的時間與金額請到「全部功能 → 價目表」修改。</small>
       <div id="add-svc-form" style="display:none;background:var(--pu-pale);border-radius:10px;padding:0.9rem;margin-top:8px;border:1px solid var(--pu-mid)">
         <div style="font-size:13px;font-weight:600;color:var(--pu);margin-bottom:8px">新增服務項目</div>
         <div style="display:grid;grid-template-columns:1fr 80px 80px;gap:6px;align-items:end">
@@ -3022,11 +3059,7 @@ function renderManualBook(){
     <div class="fg"><label class="flbl" for="mb-phone">手機號碼（辦會員必填）</label><input class="finp" id="mb-phone" placeholder="09xx-xxx-xxx；非會員可留空" type="tel" inputmode="numeric" maxlength="14"><div style="font-size:10px;color:var(--text3);margin-top:4px">會員需填台灣 09 開頭的 10 碼手機號碼</div></div>
     <div class="fg"><label class="flbl" for="mb-line">LINE ID（選填）</label><input class="finp" id="mb-line" placeholder="@line_id"></div>
     <div class="fg"><label class="flbl" for="mb-svc">服務項目 *</label>
-      <select class="finp" id="mb-svc">
-        <option value="">-- 選擇服務項目 --</option>
-        ${SVCS.map(s=>s.prices.map(p=>`<option value="${s.id}_${p.p}">${s.name} ${p.l} / $${p.p}</option>`).join('')).join('')}
-        ${customSvcs.map(s=>`<option value="custom_${Number(s.id)}">${esc(s.name)} ${Number(s.dur)}分 / $${Number(s.price)}</option>`).join('')}
-      </select>
+      <select class="finp" id="mb-svc">${manualServiceOptions()}</select>
       ${customSvcEditor}
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
@@ -3079,11 +3112,22 @@ async function submitManual(){
     const dp=parseDateInput(dateRaw,new Date().getFullYear()); if(!dp){alert('日期格式請輸入 9/11 或 2026-09-11');return;}
     const parts=svcVal.split('_'),svcId=parts[0],priceStr=parts[1]; let svcName,durVal,priceVal,durationMinutes;
     if(svcId==='custom'){ const cust=customSvcs.find(s=>s.id===parseInt(priceStr)); if(!cust){alert('找不到自訂服務');return;} svcName=cust.name;durationMinutes=Number(cust.dur)||60;durVal=durationMinutes+'分';priceVal=cust.price; }
-    else{ const svcObj=SVCS.find(s=>s.id===parseInt(svcId)); if(!svcObj){alert('找不到服務項目');return;} const priceObj=svcObj.prices.find(p=>p.p===parseInt(priceStr)); if(!priceObj){alert('找不到價格');return;} svcName=svcObj.name;durationMinutes=selectedSvcDurationMinutes({...svcObj,selectedPrice:priceObj});durVal=durationMinutes+'分';priceVal=priceObj.p; }
+    else{
+      const session=cur, select=document.getElementById('mb-svc');
+      try{await getServiceCatalog();}catch(error){alert(error.message);return;}
+      if(session!==cur||!canManageBookingsSession()||!select.isConnected||select.value!==svcVal)return;
+      const svcObj=SVCS.find(s=>s.id===Number(svcId)),priceObj=svcObj?.prices[Number(priceStr)];
+      if(!priceObj || Number(parts[2])!==priceObj.p || parts[3]!==priceObj.l){
+        select.innerHTML=manualServiceOptions();
+        alert('價目表已更新，請重新選擇服務項目。其他欄位已保留。');return;
+      }
+      svcName=svcObj.name; durationMinutes=selectedSvcDurationMinutes({...svcObj,selectedPrice:priceObj});
+      durVal=durationMinutes+'分'; priceVal=priceObj.p;
+    }
     if(bed && findBedConflicts({dateKey:dp.key,time,durationMinutes,bed}).length){alert('這個床位與現有預約時段重疊，請換床位或時間');return;}
     const thObj=THERAPISTS.find(t=>t.id===therapistId),assignedEmp=therapistId!=='none'?employees.find(e=>employeeTherapistId(e)===therapistId):null,acceptEmp=canManageBookingsSession()?(assignedEmp||cur.user):cur.user,bId='B'+Date.now().toString(36).toUpperCase()+'M';
     b={id:bId,custId:'MANUAL',name,phone:storedPhone,svc:cleanText(svcName,180),dur:durVal,durationMinutes,price:priceVal,date:dp.display,dateKey:dp.key,year:dp.y,time,bed,therapistId:therapistId==='none'?null:therapistId,therapistName:thObj?thObj.name:null,supportId:supportId||null,supportName:supportObj?supportObj.name:null,startTime:null,endTime:null,extraMins:0,status:'accepted',lineId:cleanText(document.getElementById('mb-line').value,80),note:note+(isNew?' ★新客人':isMember?' ★會員':''),acceptedBy:acceptEmp.id,acceptedAt:now(),acceptedAtTimestamp:Date.now(),isNew,isMember};
-    if(isBossSession() && !appointmentFitsBusinessHours(time,durationMinutes)) b.flexibleHours=true;
+    if(isBossSession() && !TherapistSchedule.fullyWithinHours(time,durationMinutes)) b.flexibleHours=true;
     const created=await createBookingAtomic(b);b=created.booking;bookings.unshift(b);
     let c=customers.find(c=>storedPhone&&customerPhoneKey(c.phone)===customerPhoneKey(storedPhone));
     const wasMember=!!(c&&c.isMember),createdAt=new Date().toISOString();let customerSaved=true,welcomeNotice='';
@@ -3709,24 +3753,23 @@ async function addTime(bookId, mins){
       if(current.status!=='accepted'||current.endTime){const er=new Error('STATE_CHANGED');er.code='booking-state-changed';throw er;}
       if(!canManageBookingsSession()&&current.acceptedBy!==cur.user.id){const er=new Error('NOT_OWNER');er.code='not-owner';throw er;}
       const extra=(Number(current.extraMins)||0)+mins;if(extra>1440){const er=new Error('TOO_MUCH_TIME');er.code='too-much-time';throw er;}return {...current,extraMins:extra};
-    });
+    },{force:false});
     Object.assign(b,updated);
-    if(b.bed){try{await reserveBedSlot(b,{force:true});}catch(lockErr){console.warn('加時後床位鎖同步失敗',lockErr);toast('加時已儲存，但床位同步失敗','sys','床位提醒');}}
     timerAlertsShown.delete(bookId);
     toast('⏱️ 加時 '+mins+' 分鐘 → '+b.name+' 共加 '+b.extraMins+' 分','sys','加時');
     const bi=bookingInterval(b);
     const affected=bookings.filter(x=>x.id!==bookId&&Number(x.bed)===Number(b.bed)&&bookingDateKey(x)===bookingDateKey(b)&&x.status!=='declined').filter(x=>{const xi=bookingInterval(x);return intervalsOverlap(bi.start,bi.end,xi.start,xi.end);});
     if(affected.length>0) toast('⚠️ 注意：同床位後續客人可能受影響，請確認','sys','床位提醒');
     renderStaffContent(); if(b.startTime&&!b.endTime)startTimerLoop();
-  }catch(e){if(['therapist-conflict','staff-capacity'].includes(e?.code))alert(e.publicMessage);else if(e&&e.code==='not-owner')alert('只能替自己承接的服務加時');else if(e&&e.code==='booking-state-changed')alert('服務已完成或狀態已變更，無法加時');else if(e&&e.code==='too-much-time')alert('累計加時不可超過 1440 分鐘');else alert('加時資料儲存失敗，請確認網路後再試');}
+  }catch(e){if(e?.code==='bed-conflict')alert('加時後與同床位其他預約重疊，未加時。請先調整床位或時間。');else if(['therapist-conflict','staff-capacity'].includes(e?.code))alert(e.publicMessage);else if(e&&e.code==='not-owner')alert('只能替自己承接的服務加時');else if(e&&e.code==='booking-state-changed')alert('服務已完成或狀態已變更，無法加時');else if(e&&e.code==='too-much-time')alert('累計加時不可超過 1440 分鐘');else alert('加時資料儲存失敗，請確認網路後再試');}
   finally{endAction('addtime_'+bookId);}
 }
 
 async function addTimeCustom(bookId){
   const inp = document.getElementById('add-time-inp-'+bookId);
   if(!inp) return;
-  const mins = parseInt(inp.value);
-  if(isNaN(mins)||mins<=0){alert('請填入有效分鐘數');return;}
+  const mins = Number(inp.value);
+  if(!Number.isInteger(mins)||mins<=0){alert('請填入有效的整數分鐘');return;}
   await addTime(bookId, mins);
 }
 
@@ -4041,7 +4084,7 @@ async function doSaveEdit(newName,newPhone,newSvc,dp,newTime,newBed,newNote,newT
       if(!['new','accepted'].includes(current.status))throw Object.assign(new Error('STATE_CHANGED'),{code:'booking-state-changed'});
       if(current.status==='accepted'&&!canManageBookingsSession()&&current.acceptedBy!==cur.user.id)throw Object.assign(new Error('NOT_OWNER'),{code:'not-owner'});
       if(current._updated!==b._updated)throw Object.assign(new Error('STATE_CHANGED'),{code:'booking-state-changed'});
-      if(isBossSession()) changes.flexibleHours=!appointmentFitsBusinessHours(
+      if(isBossSession()) changes.flexibleHours=!TherapistSchedule.fullyWithinHours(
         current.startTime || changes.time,bookingDurationMins(current)+Number(current.extraMins||0));
       if (current.status === 'accepted' && (current.therapistId || null) !== newThId) {
         const assignee = (newThId && employees.find(e => employeeTherapistId(e) === newThId)) || cur.user;
@@ -4140,6 +4183,6 @@ document.addEventListener('click', function(e){
     <div id="clock-log-body"></div>
   </div>
 </div>
-<footer id="system-version-footer">元氣堂傳統整復推拿 <span>／</span> 系統 v2.1.12 · 介面 2026.12</footer>
+<footer id="system-version-footer">元氣堂傳統整復推拿 <span>／</span> 系統 v2.1.13 · 介面 2026.12</footer>
 </body>
 </html>

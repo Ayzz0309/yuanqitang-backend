@@ -7,6 +7,7 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 const { createBookingCorrectionService, installBookingCorrectionRoutes } = require('./booking-correction-api');
 const { createAccountSupportService, installAccountSupportRoutes } = require('./account-support-api');
+const { installServicePriceRoutes } = require('./service-prices-api');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -441,7 +442,7 @@ async function sendLineMsg(to, text) {
 }
 
 // ── 健康檢查 ──
-app.get('/', (req, res) => res.json({ status: 'ok', service: '元氣堂預約系統後端', version: '2.1.12' }));
+app.get('/', (req, res) => res.json({ status: 'ok', service: '元氣堂預約系統後端', version: '2.1.13' }));
 
 // ── 員工註冊（註冊碼只存在 Render 環境變數）──
 app.post('/api/register/employee', registrationLimiter, async (req, res) => {
@@ -1195,9 +1196,10 @@ app.get('/api/check-groups', (req, res) => {
 
 installAccountSupportRoutes({
   app, service: accountSupportService,
-  loginLimiter, adminLimiter, recoveryLimiter
+  loginLimiter, registrationLimiter, adminLimiter, recoveryLimiter
 });
 
+installServicePriceRoutes({app, db:firestore, authorizeBoss:accountSupportService.authorizeBoss, limiter:adminLimiter});
 installBookingCorrectionRoutes({app,service:createBookingCorrectionService({db:firestore,managementCode:BOSS_RECOVERY_CODE}),limiter:adminLimiter});
 
 app.use((error, req, res, next) => {

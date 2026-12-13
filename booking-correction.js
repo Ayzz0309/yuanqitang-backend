@@ -70,6 +70,15 @@
   function plan(current,input){
     if(!['new','accepted','done'].includes(current.status))throw error('BOOKING_NOT_EDITABLE','已取消或婉拒的預約不能改單');
     const reason=text(input.reason,300);if(reason.length<2)throw error('REASON_REQUIRED','請填寫至少兩個字的更正原因');
+    if(input.action==='reduceExtraTime'){
+      if(current.status!=='accepted'||current.endTime||current.endTimestamp)throw error('EXTRA_TIME_CLOSED','只能調整已接受且尚未切單的預約');
+      const previous=Number(current.extraMins),minutes=input.extraMins;
+      if(!Number.isSafeInteger(previous)||previous<=0||!Number.isSafeInteger(minutes)||minutes<0||minutes>=previous){
+        throw error('INVALID_EXTRA_TIME','請輸入比原加時少的整數分鐘，填 0 可取消全部加時');
+      }
+      // Extra time is a timer adjustment. Never rebuild a legacy order or reprice a coupon.
+      return {booking:{...current,extraMins:minutes},reason,releaseCoupon:false,couponOverride:false};
+    }
     const items=normalizeItems(input.items),subtotal=items.reduce((sum,row)=>sum+row.price,0),minutes=items.reduce((sum,row)=>sum+row.durationMinutes,0);
     if(minutes+Number(current.extraMins||0)>1440)throw error('DURATION_TOO_LARGE','含加時的總分鐘超過限制');
     let coupon=current.coupon?JSON.parse(JSON.stringify(current.coupon)):null,discount=0,releaseCoupon=false,couponOverride=false;

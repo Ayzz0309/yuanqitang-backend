@@ -2,6 +2,8 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
+const vm=require('node:vm');
+const {readFileSync}=require('node:fs');
 const express=require('express');
 const C=require('../booking-correction');
 const {createBookingCorrectionService,installBookingCorrectionRoutes}=require('../booking-correction-api');
@@ -41,6 +43,77 @@ function input(f,overrides={}){
     items:[foot],reason:'客人更換服務',note:'更正備註',finalPrice:700,discountAmount:0,...overrides};
 }
 const audits=f=>[...f.db.records].filter(([key])=>key.startsWith('bookingCorrections/')).map(([,value])=>value);
+
+test('staff dialog previews a reduction and requires confirmation before clearing the extra time',async()=>{
+  const b={...base,extraMins:150},f=fixture({'bookings/B001':b});
+  const nodes={'booking-correction-modal':{classList:{remove(){},add(){}}},'rc-body':{},'rc-save':{},'rc-extra':{value:''},'rc-summary':{},'rc-error':{}};
+  const ctx=vm.createContext({bookings:[b],crypto:crypto.webcrypto,BookingCorrection:C,esc:String,
+    displayBookingDate:C.dateKey,requireBookingManager:()=>true,canManageBookingsSession:()=>true,
+    cur:{type:'emp',user:{id:manager.id,pw:manager.password}},beginAction:()=>true,endAction(){},
+    toast(){},renderStaffNav(){},renderStaffContent(){},migrateBookingInMemory:row=>row,
+    document:{addEventListener(){},getElementById:id=>nodes[id]||null}});
+  vm.runInContext(readFileSync(require.resolve('../booking-correction-ui'),'utf8'),ctx);
+  ctx.correctionRequest=async(path,payload)=>{
+    assert.equal(path,'/api/admin/correct-booking');assert.equal(payload.items,undefined);
+    return f.service.correct(payload);
+  };
+  ctx.openExtraTimeCorrection(b.id);
+  assert.equal(nodes['rc-save'].disabled,true);
+  for(const value of ['150','-5','30.5','']){
+    nodes['rc-extra'].value=value;ctx.previewExtraTime();assert.equal(nodes['rc-save'].disabled,true);
+  }
+  nodes['rc-extra'].value='30';ctx.previewExtraTime();
+  assert.equal(nodes['rc-save'].disabled,false);assert.match(nodes['rc-summary'].textContent,/服務共 90 分鐘/);
+  ctx.clearExtraTimeDraft();assert.match(nodes['rc-summary'].textContent,/服務共 60 分鐘/);
+  assert.equal(f.db.records.get('bookings/B001').extraMins,150);
+  await ctx.saveBookingCorrection();
+  assert.equal(ctx.bookings[0].extraMins,0);assert.equal(f.db.records.get('bookings/B001').extraMins,0);
+  assert.equal(audits(f).length,1);assert.equal(audits(f)[0].byId,manager.id);
+});
+
+test('cancel +150 before starting, preserving the original service, payment and coupon reservation',async()=>{
+  const booking={...base,extraMins:150,time:'20:30',coupon,couponStatus:'reserved',discountAmount:200,payablePrice:600};
+  const wallet={coupons:[{id:'CP001',status:'reserved',reservedBookingId:'B001'}]};
+  const key='bedLocks/2026-10-20_bed1',other={bookingId:'B002',start:1300,end:1370,status:'new'};
+  const f=fixture({'bookings/B001':booking,'customers/C001':wallet,
+    [key]:{reservations:[{bookingId:'B001',start:1230,end:1450,status:'accepted'},other]}});
+  // Ignore unrelated payload fields even if a client also sends a service, note or coupon edit.
+  const request=input(f,{actor:manager,action:'reduceExtraTime',extraMins:0,releaseCoupon:true,reason:'取消全部加時'});
+  const result=await f.service.correct(request);
+  for(const [key,value] of Object.entries(booking)){
+    if(key!=='extraMins'&&key!=='_updated')assert.deepEqual(result.booking[key],value,key);
+  }
+  assert.equal(result.booking.extraMins,0);assert.equal(result.bedWarning,false);
+  assert.deepEqual(f.db.records.get('customers/C001'),wallet);
+  const rows=f.db.records.get(key).reservations;
+  assert.equal(rows.length,2);assert.deepEqual(rows[0],other);assert.equal(rows[1].end,1300);
+  assert.equal((await f.service.correct(request)).alreadyApplied,true);
+  await assert.rejects(f.service.correct({...request,extraMins:15}),/REQUEST_REUSED/);
+  assert.equal(audits(f).length,1);assert.equal(audits(f)[0].before.extraMins,150);assert.equal(audits(f)[0].after.extraMins,0);
+});
+test('reduce extra minutes on a live legacy order even if its late start still overlaps the next bed booking',async()=>{
+  const booking={...base,items:undefined,extraMins:150,startTime:'14:25',startTimestamp:Date.parse('2026-10-20T06:25:30Z')};
+  const f=fixture({'bookings/B001':booking,'bookings/B002':{...base,id:'B002',time:'15:30'}});
+  const result=await f.service.correct(input(f,{action:'reduceExtraTime',extraMins:30,reason:'調減加時'}));
+  assert.equal(result.booking.extraMins,30);assert.equal(result.booking.startTimestamp,booking.startTimestamp);
+  assert.equal(result.booking.items,undefined);assert.equal(result.booking.status,'accepted');assert.equal(result.bedWarning,true);
+  assert.equal(f.db.records.get('bedLocks/2026-10-20_bed1').reservations[0].end,965.5);
+});
+test('invalid, unauthorized, stale, or closed order reductions cannot change a booking',async()=>{
+  const f=fixture({'bookings/B001':{...base,extraMins:150}});
+  const request=input(f,{action:'reduceExtraTime',extraMins:0,reason:'取消加時'});
+  for(const extraMins of [-1,1.5,150,180,'',null,false,'0',[]]){
+    await assert.rejects(f.service.correct({...request,extraMins}),/INVALID_EXTRA_TIME/);
+  }
+  await assert.rejects(f.service.correct({...request,actor:{id:'employee',password:employeePassword,role:'boss'}}),/ROLE_DENIED/);
+  f.db.records.get('bookings/B001').extraMins=165;
+  await assert.rejects(f.service.correct(request),/BOOKING_CHANGED/);
+  for(const status of ['done','declined','new']){
+    f.db.records.get('bookings/B001').status=status;
+    await assert.rejects(f.service.correct(input(f,{action:'reduceExtraTime',extraMins:0})),/EXTRA_TIME_CLOSED|BOOKING_NOT_EDITABLE/);
+  }
+  assert.equal(f.db.records.get('bookings/B001').extraMins,165);assert.equal(audits(f).length,0);
+});
 
 test('legacy and migrated bookings produce the same fingerprint; field order does not matter',async()=>{
   const old={...base,dateKey:undefined,durationMinutes:undefined},migrated={...old,dateKey:'2026-10-20',durationMinutes:60};
@@ -213,4 +286,18 @@ test('longer service on another bed cannot overlap a therapist or helper on an e
     assert.equal(f.db.records.get('bookings/B001').durationMinutes,60);
     assert.equal(audits(f).length,0);
   }
+});
+
+test('published rates apply to a new selection without repricing old bookings',async()=>{
+  const revised={revision:1,overrides:{1:[{l:'60分',p:850},{l:'90分',p:1250}]}};
+  const f=fixture({'servicePrices/current':revised});
+  assert.equal(f.db.records.get('bookings/B001').price,800);
+  const changed=await f.service.correct(input(f,{actor:manager,items:[{...item,durationMinutes:90,price:1250}]}));
+  assert.equal(changed.booking.durationMinutes,90);assert.equal(changed.booking.price,1250);
+  await assert.rejects(f.service.correct(input(f,{actor:manager,items:[item]})),/CUSTOM_PRICE_BOSS_ONLY/);
+});
+test('a changed price list cannot silently overwrite a pending correction quote',async()=>{
+  const f=fixture({'servicePrices/current':{revision:2,overrides:{}}});
+  await assert.rejects(f.service.correct(input(f,{priceRevision:1})),/CATALOG_CHANGED/);
+  assert.equal(f.db.records.get('bookings/B001').price,800);assert.equal(audits(f).length,0);
 });

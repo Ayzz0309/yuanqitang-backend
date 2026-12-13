@@ -2,7 +2,7 @@
 const crypto=require('node:crypto');
 const C=require('./booking-correction');
 const staffSchedule = require('./therapist-schedule');
-const catalog=require('./service-catalog');
+const {readCatalog}=require('./service-prices-api');
 function fail(status,code,message){return Object.assign(new Error(code),{status,publicMessage:message});}
 function equal(a,b){const x=Buffer.from(String(a||'')),y=Buffer.from(String(b||''));return y.length>0&&x.length===y.length&&crypto.timingSafeEqual(x,y);}
 function id(value){return typeof value==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(value)?value:'';}
@@ -10,7 +10,7 @@ function hash(value){return crypto.createHash('sha256').update(value).digest('he
 function minutes(value){const match=/^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(String(value||''));return match&&Number(match[1])<24&&Number(match[2])<60?Number(match[1])*60+Number(match[2]):NaN;}
 function interval(b,buffer){
   const started=Number(b.startTimestamp),finished=Number(b.endTimestamp);
-  const localMinutes=timestamp=>{const d=new Date(timestamp+8*3600000);return d.getUTCHours()*60+d.getUTCMinutes();};
+  const localMinutes=timestamp=>{const d=new Date(timestamp+8*3600000);return d.getUTCHours()*60+d.getUTCMinutes()+d.getUTCSeconds()/60;};
   const start=b.startTime?(started>0?localMinutes(started):minutes(b.startTime)):minutes(b.time);
   let end=b.endTime?(finished>0?localMinutes(finished):minutes(b.endTime)):start+C.bookingMinutes(b)+Number(b.extraMins||0);
   if(b.endTime&&end<start)end+=1440;
@@ -25,10 +25,29 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
     return {id:snapshot.id,name:C.text(employee.name||snapshot.id,80),role:employee.role};
   }
   function requireBoss(actor,code){if(actor.role!=='boss'||!equal(code,managementCode))throw fail(403,'BOSS_CODE_REQUIRED','更正完成單據或查看修改紀錄需輸入正確的店長管理碼');}
+  async function validateItemChanges(tx,actor,current,next,priceRevision){
+    // Validate service identity against the same catalog used by the browser.
+    const {services:catalog,revision}=await readCatalog(db,tx);
+    if(priceRevision!==undefined&&priceRevision!==revision)throw fail(409,'CATALOG_CHANGED','價目表已更新，請關閉後重新選擇服務');
+    const customSnapshot=await tx.get(db.collection('settings').doc('customSvcs'));
+    const customs=customSnapshot.exists&&Array.isArray(customSnapshot.data().list)?customSnapshot.data().list:[];
+    for(const row of next.items){
+      const preset=typeof row.id==='number'?catalog.find(service=>service.id===row.id):null;
+      const custom=typeof row.id==='string'?customs.find(service=>'custom_'+service.id===row.id):null;
+      if((preset&&row.name!==preset.name)||(custom&&row.name!==custom.name)||(!preset&&!custom&&row.id!==null))throw fail(400,'SERVICE_ID_MISMATCH','服務編號與名稱不符，請重新選擇服務');
+      if(actor.role!=='boss'){
+        const unchanged=C.normalizeItems(C.itemsFrom(current)).some(old=>C.stable(old)===C.stable(row));
+        const option=preset&&preset.prices.some(price=>price.p===row.price&&C.duration(price.l,C.duration(preset.prices[0].l))===row.durationMinutes);
+        if(!unchanged&&!option&&!(custom&&Number(custom.price)===row.price&&Number(custom.dur)===row.durationMinutes))throw fail(403,'CUSTOM_PRICE_BOSS_ONLY','手動服務、分鐘或價格調整請由店長操作');
+      }
+    }
+  }
   async function correct(body){
     ready();const bookingId=id(body.bookingId),requestId=String(body.requestId||'');
     if(!bookingId||!/^[a-f0-9-]{36}$/i.test(requestId)||!/^[a-f0-9]{64}$/i.test(body.expectedFingerprint||''))throw fail(400,'INPUT_INVALID','改單資料不完整，請關閉後重新開啟');
-    const input={items:body.items,note:body.note,reason:body.reason,discountAmount:body.discountAmount,finalPrice:body.finalPrice,releaseCoupon:body.releaseCoupon===true};
+    const extraOnly=body.action==='reduceExtraTime';
+    const input=extraOnly?{action:body.action,extraMins:body.extraMins,reason:body.reason}:
+      {items:body.items,note:body.note,reason:body.reason,discountAmount:body.discountAmount,finalPrice:body.finalPrice,releaseCoupon:body.releaseCoupon===true};
     const payloadHash=hash(C.stable(input)),ref=db.collection('bookings').doc(bookingId),auditRef=db.collection('bookingCorrections').doc(bookingId+'_'+requestId);
     return db.runTransaction(async tx=>{
       const actor=await actorIn(tx,body.actor);
@@ -39,22 +58,10 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
       if(prior.exists){if(prior.data().payloadHash!==payloadHash||prior.data().byId!==actor.id)throw fail(409,'REQUEST_REUSED','此操作編號已用於其他更正，請重新開啟單據');return {booking:current,alreadyApplied:true};}
       if(hash(C.stateString(current))!==body.expectedFingerprint)throw fail(409,'BOOKING_CHANGED','此單已在其他裝置變更，請重新開啟後確認，避免蓋掉新資料');
       const result=C.plan(current,input),next=result.booking;
-      // Validate service identity against the same catalog used by the browser.
-      const customSnapshot=await tx.get(db.collection('settings').doc('customSvcs'));
-      const customs=customSnapshot.exists&&Array.isArray(customSnapshot.data().list)?customSnapshot.data().list:[];
-      for(const row of next.items){
-        const preset=typeof row.id==='number'?catalog.find(service=>service.id===row.id):null;
-        const custom=typeof row.id==='string'?customs.find(service=>'custom_'+service.id===row.id):null;
-        if((preset&&row.name!==preset.name)||(custom&&row.name!==custom.name)||(!preset&&!custom&&row.id!==null))throw fail(400,'SERVICE_ID_MISMATCH','服務編號與名稱不符，請重新選擇服務');
-        if(actor.role!=='boss'){
-          const unchanged=C.normalizeItems(C.itemsFrom(current)).some(old=>C.stable(old)===C.stable(row));
-          const option=preset&&preset.prices.some(price=>price.p===row.price&&C.duration(price.l,C.duration(preset.prices[0].l))===row.durationMinutes);
-          if(!unchanged&&!option&&!(custom&&Number(custom.price)===row.price&&Number(custom.dur)===row.durationMinutes))throw fail(403,'CUSTOM_PRICE_BOSS_ONLY','手動服務、分鐘或價格調整請由店長操作');
-        }
-      }
+      if(!extraOnly)await validateItemChanges(tx,actor,current,next,body.priceRevision);
       let customerRef=null,customer=null;
       // Changing an unfinished coupon booking uses the SAME reservation, not a new claim.
-      if(current.status!=='done'&&current.coupon&&(current.couponStatus||current.coupon.status)!=='released'){
+      if(!extraOnly&&current.status!=='done'&&current.coupon&&(current.couponStatus||current.coupon.status)!=='released'){
         const customerId=id(current.custId);if(!customerId||!current.coupon.instanceId)throw fail(409,'COUPON_RECORD_INVALID','找不到優惠券綁定紀錄，請先核對會員資料');
         customerRef=db.collection('customers').doc(customerId);
         const customerSnapshot=await tx.get(customerRef);if(!customerSnapshot.exists)throw fail(409,'CUSTOMER_MISSING','優惠券所屬會員已不存在，未更動此單');
@@ -65,7 +72,7 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
         if(result.releaseCoupon){const coupon={...wallet[index],status:'available',used:false,releasedAt:new Date(clock()).toISOString()};delete coupon.reservedBookingId;delete coupon.reservedAt;wallet[index]=coupon;}
         customer={...customer,coupons:wallet,couponUpdatedAt:new Date(clock()).toISOString()};
       }
-      if (current.status !== 'done' && actor.role === 'boss') {
+      if (!extraOnly && current.status !== 'done' && actor.role === 'boss') {
         const {start,end} = interval(next,0);
         next.flexibleHours = start < staffSchedule.customerOpen || end > staffSchedule.customerClose;
       }
@@ -76,7 +83,7 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
           throw fail(409, 'AFTER_CLOSING', '新服務總時間超過 22:00，請先調整預約時間');
         }
       }
-      let lockRef=null,lockData=null;
+      let lockRef=null,lockData=null,bedWarning=false;
       if(current.status!=='done'&&current.bed){
         const key=C.dateKey(current);if(!key)throw fail(409,'DATE_INVALID','預約日期不完整，請先修正日期');
         const config=await tx.get(db.collection('settings').doc('appConfig'));
@@ -87,11 +94,21 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
         const all=await tx.get(db.collection('bookings').where('dateKey','==',key));
         const currentInterval=interval(next,buffer);
         if(!Number.isFinite(currentInterval.start)||!Number.isFinite(currentInterval.end))throw fail(400,'TIME_INVALID','預約開始時間不正確');
-        await staffSchedule.checkAdjacentBedDays(next,currentInterval,buffer,async day =>
-          (await tx.get(db.collection('bedLocks').doc(day+'_bed'+current.bed))).data()?.reservations);
+        // A reduction cannot create a new overlap. Let staff undo an accidental
+        // extension even when an earlier late start still needs attention.
+        try{
+          await staffSchedule.checkAdjacentBedDays(next,currentInterval,buffer,async day =>
+            (await tx.get(db.collection('bedLocks').doc(day+'_bed'+current.bed))).data()?.reservations);
+        }catch(error){
+          if(!extraOnly||error.code!=='bed-conflict')throw error;
+          bedWarning=true;
+        }
         const rows=(Array.isArray(lockData.reservations)?lockData.reservations:[]).filter(row=>row&&row.bookingId!==bookingId&&row.status!=='declined');
         const comparisons=rows.concat(all.docs.filter(doc=>doc.id!==bookingId).map(doc=>doc.data()).filter(b=>b.status!=='declined'&&Number(b.bed)===Number(current.bed)).map(b=>interval(b,buffer)));
-        if(comparisons.some(other=>currentInterval.start<Number(other.end)&&currentInterval.end>Number(other.start)))throw fail(409,'BED_CONFLICT','新服務時間與同床位其他預約重疊，請先換床位或調整時間');
+        if(comparisons.some(other=>currentInterval.start<Number(other.end)&&currentInterval.end>Number(other.start))){
+          if(!extraOnly)throw fail(409,'BED_CONFLICT','新服務時間與同床位其他預約重疊，請先換床位或調整時間');
+          bedWarning=true;
+        }
         lockData={...lockData,dateKey:key,bed:current.bed,reservations:[...rows,{bookingId,start:currentInterval.start,end:currentInterval.end,status:current.status,updatedAt:new Date(clock()).toISOString()}]};
       }
       const at=new Date(clock()).toISOString();
@@ -118,7 +135,7 @@ function createBookingCorrectionService({db,managementCode,clock=Date.now}){
       tx.set(auditRef,{bookingId,requestId,payloadHash,byId:actor.id,byName:actor.name,at,reason:result.reason,
         revision:next.correctionRevision,couponReleased:result.releaseCoupon,couponOverride:result.couponOverride,
         before:C.state(current),after:C.state(next)});
-      return {booking:next,customer:customer?{id:customer.id,coupons:customer.coupons}:null};
+      return {booking:next,bedWarning,customer:customer?{id:customer.id,coupons:customer.coupons}:null};
     });
   }
   async function history(body){

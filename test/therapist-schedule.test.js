@@ -179,10 +179,11 @@ test('simultaneous named and unassigned requests can share a time with two avail
   await Promise.all([ctx.createBookingAtomic(request),ctx.createBookingAtomic({...request,id:'C',bed:3,therapistId:'T031'})]);
 });
 
-test('public booking window checks the full service on selection and submission', async () => {
-  for (const [time,minutes,allowed] of [['09:50',40,false],['10:00',40,true],['21:20',40,true],['21:30',40,false],['22:00',40,false]]) {
+test('last intake is inclusive at 22:00 and distinct from the full in-hours interval', async () => {
+  for (const [time,minutes,allowed] of [['09:50',40,false],['10:00',40,true],['21:20',40,true],['21:30',40,true],['22:00',40,true],['22:10',40,false],['22:01',30,false],['21:00',1441,false]]) {
     const {ctx}=screen({[monthKey]:{T031:{10:'全'}}});
     assert.equal(staff.fitsCustomerHours(time,minutes),allowed);
+    assert.equal(staff.fullyWithinHours(time,minutes),allowed && staff.parseShiftClock(time)+minutes<=1320);
     const submit=ctx.createBookingAtomic({...request,id:time,time,durationMinutes:minutes});
     if (allowed) await submit;
     else await assert.rejects(submit,{code:'customer-hours'});
@@ -202,4 +203,43 @@ test('overnight bed and cleanup reservations cannot race across midnight on sepa
   assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
   assert.equal(results.find(x=>x.status==='rejected').reason.code,'bed-conflict');
   assert.equal([...records.keys()].filter(k=>k.startsWith('bookings/')).length,1);
+});
+
+test('customer can start 90 or 120 minutes at 21:00 or 22:00 on a closing shift, with or without a named therapist',async()=>{
+  for(const time of ['21:00','22:00'])for(const durationMinutes of [90,120])for(const therapistId of [null,'T031']){
+    const {ctx,records}=screen({[monthKey]:{T031:{10:'10-22'}}});
+    ctx.selectedTotalDuration=()=>durationMinutes;
+    assert.equal(ctx.anyTherapistWorking(dateKey,time),true);
+    const {booking}=await ctx.createBookingAtomic({...request,time,durationMinutes,therapistId});
+    assert.equal(booking.durationMinutes,durationMinutes);
+    assert.equal(records.get('bedLocks/'+dateKey+'_bed2').reservations[0].end,staff.parseShiftClock(time)+durationMinutes+10);
+    // A second customer using a different bed still needs another closing therapist.
+    await assert.rejects(ctx.createBookingAtomic({...request,time:'22:00',bed:1,id:'LATE'}),{code:'staff-capacity'});
+  }
+});
+test('an earlier shift, time off, a clock-out and a later conflict each block late bookings',async()=>{
+  for(const seed of [
+    {[monthKey]:{T031:{10:'10-21:30'}}},
+    {[monthKey]:{T031:{10:'OFF'}}},
+    {[monthKey]:{T031:{10:'18'}},'clocks/T031':{clockDateKey:dateKey,clockOut:'21:35'}},
+    {[monthKey]:{T031:{10:'18'}},'bookings/A':{...first,dateKey,time:'22:30'}}
+  ]){
+    const {ctx}=screen(seed);
+    ctx.selectedTotalDuration=()=>120;
+    ctx.bookings=seed['bookings/A']?[seed['bookings/A']]:[];
+    assert.equal(ctx.anyTherapistWorking(dateKey,'21:00'),false);
+    for (const therapistId of [null,'T031']) await assert.rejects(
+      ctx.createBookingAtomic({...request,time:'21:00',durationMinutes:120,therapistId}),
+      error=>['staff-capacity','therapist-conflict'].includes(error.code));
+  }
+});
+test('late customer service accounts for next-day bed turnover and overnight staff',async()=>{
+  const night={...request,time:'22:00',durationMinutes:120,therapistId:'T031'};
+  const other={...first,id:'next',dateKey:'2026-12-11',time:'00:05',bed:2,therapistId:'T043'};
+  const {ctx}=screen({[monthKey]:{T031:{10:'18'}}});
+  await ctx.createBookingAtomic(night);
+  await assert.rejects(ctx.createBookingAtomic(other),{code:'bed-conflict'});
+  await ctx.createBookingAtomic({...other,time:'00:10'});
+  const next=screen({[monthKey]:{T031:{10:'18'}},'bookings/next':{...other,bed:3,therapistId:'T031'}});
+  await assert.rejects(next.ctx.createBookingAtomic({...night,durationMinutes:150}),{code:'therapist-conflict'});
 });

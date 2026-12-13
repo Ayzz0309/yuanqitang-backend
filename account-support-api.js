@@ -79,6 +79,47 @@ function createAccountSupportService({ db, managementCode, clock = Date.now }) {
     } else throw fail(400, 'ACCOUNT_TYPE_INVALID', '請選擇客人或員工登入');
     return { account: publicAccount(snapshot) };
   }
+  async function registerCustomer(body) {
+    ready();
+    const clean = value => typeof value === 'string' ? value.replace(/[<>]/g, '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0,80) : '';
+    const name = clean(body.name), lineId = clean(body.lineId), password = body.password;
+    const phone = typeof body.phone === 'string' ? phoneKey(body.phone) : '';
+    if (!name || !/^09\d{8}$/.test(phone) || typeof password !== 'string' || password.length < 6 || password.length > 128) {
+      throw fail(400, 'REGISTER_INVALID', '請填寫姓名、正確的手機號碼及 6–128 位密碼');
+    }
+    // Use the same per-phone lock as legacy phone completion and history linking.
+    // An empty phone query alone cannot prevent two simultaneous initial signups.
+    const phoneHash = crypto.createHash('sha256').update('phone|' + phone).digest('hex').slice(0,48);
+    const bindingRef = db.collection('phoneBindings').doc(phoneHash);
+    const customers = db.collection('customers'), newId = 'C' + crypto.randomUUID();
+    return db.runTransaction(async tx => {
+      const binding = await tx.get(bindingRef);
+      const all = await tx.get(customers);
+      const matches = all.docs.filter(doc => phoneKey(doc.data().phone) === phone);
+      const boundId = binding.data()?.customerId;
+      if (matches.length > 1 || (boundId && boundId !== matches[0]?.id && all.docs.some(doc => doc.id === boundId))) {
+        throw fail(409, 'ACCOUNT_AMBIGUOUS', '此手機有多筆會員資料，請聯絡店長核對');
+      }
+      const existing = matches[0], previous = existing?.data() || {};
+      if (previous.pw || previous.accountType === 'registered' || previous.registeredAt || previous.passwordRevision) {
+        throw fail(409, 'ALREADY_REGISTERED', '此手機已註冊，請直接登入。忘記密碼可請店長協助重設');
+      }
+      if (existing && ((previous.accountType && previous.accountType !== 'manual') ||
+          clean(previous.name).normalize('NFKC') !== name.normalize('NFKC'))) {
+        throw fail(409, 'ONSITE_MISMATCH', '此手機已有現場資料，請聯絡店長核對姓名及手機');
+      }
+      const id = existing?.id || newId, at = new Date(clock()).toISOString();
+      const data = {
+        ...previous, id, name, phone, lineId:lineId || previous.lineId || '', pw:password,
+        accountType:'registered', registeredAt:at, createdAt:previous.createdAt || at, _updated:at,
+        isMember:true, memberSince:previous.memberSince || at, phoneVerified:previous.phoneVerified === true,
+        coupons:previous.coupons || []
+      };
+      tx.set(customers.doc(id), data);
+      tx.set(bindingRef, { customerId:id, phoneHash, boundAt:at, source:'customer_registration' });
+      return { account: publicAccount({id, data:() => data}), isNewMembership:previous.isMember !== true };
+    });
+  }
   async function reset(body) {
     ready();
     const collection = body.kind === 'customer' ? 'customers' : body.kind === 'employee' ? 'employees' : '';
@@ -131,16 +172,17 @@ function createAccountSupportService({ db, managementCode, clock = Date.now }) {
       return { bossId: target.id, created: false };
     });
   }
-  return { login, reset, recoverBoss, authorizeBoss: bossIn };
+  return { login, registerCustomer, reset, recoverBoss, authorizeBoss: bossIn };
 }
 
-function installAccountSupportRoutes({ app, service, loginLimiter, adminLimiter, recoveryLimiter }) {
+function installAccountSupportRoutes({ app, service, loginLimiter, registrationLimiter = loginLimiter, adminLimiter, recoveryLimiter }) {
   const route = action => async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try { res.json({ ok: true, ...await action(req.body || {}) }); }
     catch (error) { res.status(error.status || 500).json({ error: error.publicMessage || '帳號服務暫時無法使用，請稍後再試', code: error.status ? error.message : 'ACCOUNT_SERVICE_FAILED' }); }
   };
   app.post('/api/auth/login', loginLimiter, route(service.login));
+  app.post('/api/register/customer', registrationLimiter, route(service.registerCustomer));
   app.post('/api/admin/reset-account-password', adminLimiter, route(service.reset));
   app.post('/api/admin/reset-boss-password', recoveryLimiter, route(service.recoverBoss));
 }
