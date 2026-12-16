@@ -84,7 +84,7 @@ test('simultaneous registrations with local and international phone formats crea
   const results = await Promise.allSettled([service.registerCustomer(input),
     service.registerCustomer({ ...input, phone:'＋８８６ 922-111-222' })]);
   assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
-  assert.equal(results.find(result => result.status === 'rejected').reason.message, 'ALREADY_REGISTERED');
+  assert.equal(results.find(result => result.status === 'rejected').reason.message, 'PHONE_ALREADY_REGISTERED');
   const created = results.find(result => result.status === 'fulfilled').value;
   assert.equal(created.isNewMembership, true);
   assert.ok(!JSON.stringify(created).includes(input.password));
@@ -102,18 +102,19 @@ test('registration never resets credentials or guesses between ambiguous or mism
     'customers/M1':{ name:'王先生', phone:'0911111111', accountType:'manual', pw:'' } });
   const before = structuredClone(db.records);
   for (const [phone, name, error] of [
-    ['+886 912-345-678', customer.name, 'ALREADY_REGISTERED'],
+    ['+886 912-345-678', customer.name, 'PHONE_ALREADY_REGISTERED'],
     ['0987654321', '現場客人', 'ACCOUNT_AMBIGUOUS'],
-    ['0911111111', '林先生', 'ONSITE_MISMATCH']
+    ['0911111111', '林先生', 'LEGACY_ACCOUNT_REQUIRES_BOSS_LINK']
   ]) await assert.rejects(service.registerCustomer({ phone, name, password:'test-register' }), { message:error });
   assert.deepEqual(db.records, before);
 });
-test('first signup of a matching onsite member preserves their wallet, history, and existing membership date', async () => {
+test('onsite history requires boss verification before activation and preserves wallet and membership date', async () => {
   const old = { name:'林先生', phone:'0911-222-333', pw:'', accountType:'manual', isMember:true, memberSince:'2026-01-02',
     coupons:[{ id:'OLD', status:'used' }], bookCount:7, lineId:'original' };
   const { db, service } = fixture({ 'customers/M1':old });
-  const result = await service.registerCustomer({ phone:'0911222333', name:old.name, password:'test-onsite', role:'boss' });
-  assert.equal(result.isNewMembership, false);
+  await assert.rejects(service.registerCustomer({ phone:'0911222333', name:old.name, password:'test-onsite' }), {message:'LEGACY_ACCOUNT_REQUIRES_BOSS_LINK'});
+  assert.deepEqual(db.records.get('customers/M1'), old);
+  const result = await service.claimLegacyCustomer({actor:boss,recoveryCode:code,legacyCustomerId:'M1',password:'test-onsite',passwordConfirm:'test-onsite'});
   assert.equal(result.account.id, 'M1');
   const after = db.records.get('customers/M1');
   for (const key of ['memberSince', 'coupons', 'bookCount', 'lineId']) assert.deepEqual(after[key], old[key]);
@@ -185,7 +186,7 @@ test('HTTP login, reset and recovery routes enforce permissions and suppress int
   const post = (path, body) => fetch(url + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   try {
     const signup = await post('/api/register/customer', { name:'註冊測試', phone:'0922333444', password:'test-register-http' });
-    assert.equal(signup.status, 200); assert.equal(signup.headers.get('cache-control'), 'no-store');
+    assert.equal(signup.status, 201); assert.equal(signup.headers.get('cache-control'), 'no-store');
     assert.ok(!JSON.stringify(await signup.json()).includes('test-register-http'));
     const login = await post('/api/auth/login', { kind: 'employee', account: employee.id, password: employee.pw });
     assert.equal(login.status, 200); assert.equal(login.headers.get('cache-control'), 'no-store');
