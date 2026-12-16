@@ -10,7 +10,7 @@ async function requestPrices(payload) {
   try {
     const response = await fetch(url, {
       cache: 'no-store', signal: controller.signal,
-      ...(editing ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)} : {})
+      ...(editing ? {method:'POST', headers:{'Content-Type':'application/json', ...(cur.sessionToken ? {Authorization:'Bearer '+cur.sessionToken} : {})}, body:JSON.stringify(payload)} : {})
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.ok || !Number.isSafeInteger(data.revision) || data.revision < 0 ||
