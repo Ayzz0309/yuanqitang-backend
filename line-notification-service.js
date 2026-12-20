@@ -208,10 +208,10 @@ function buildCustomerMessage(eventType, context) {
       const prevWhen = previousBooking ? formatTaipeiDateTime(bookingDateKeyOf(previousBooking), previousBooking.time) : '';
       const prevService = previousBooking ? formatServiceSummary(previousBooking) : '';
       const prevPart = prevWhen ? `原預約：${prevWhen}${prevService ? `（${prevService}）` : ''}；` : '';
-      return `【元氣堂｜預約已異動】${prevPart}新預約：${when}，${service}${therapistPart}。原提醒已同步更新。查看或修改請開啟『我的預約』：${portal}。聯絡元氣堂 ${storePhone}。`;
+      return `【元氣堂｜預約已異動】${prevPart}新預約：${when}，${service}${therapistPart}。請以新的預約資訊為準。查看或修改請開啟『我的預約』：${portal}。聯絡元氣堂 ${storePhone}。`;
     }
     case 'booking_cancelled':
-      return `【元氣堂｜預約已取消】原訂 ${when}，${service} 已取消，相關到店提醒已撤銷。如需重新預約請開啟『我的預約』：${portal}。聯絡元氣堂 ${storePhone}。`;
+      return `【元氣堂｜預約已取消】原訂 ${when}，${service} 已取消。如需重新預約請開啟『我的預約』：${portal}。聯絡元氣堂 ${storePhone}。`;
     case 'booking_declined':
       return `【元氣堂｜預約未能承接】很抱歉，${when}（${service}）目前無法安排，已釋出原保留名額與優惠券。歡迎透過『我的預約』改選其他時段：${portal}。聯絡元氣堂 ${storePhone}。`;
     case 'booking_reminder':

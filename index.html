@@ -610,11 +610,12 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
   <div id="cs5" class="sc hidden">
     <div class="success-wrap">
       <div class="success-ring">✓</div>
-      <div class="success-h">預約成功！</div>
+      <div class="success-h">預約已送出，待店家確認</div>
       <div class="success-p" id="success-msg"></div>
       <div class="line-tip" id="success-line-tip">📱 預約已送出，店家確認後將依您的 LINE 綁定設定發送通知。</div>
       <div class="sum-box" id="success-sum"></div>
-      <button class="pbtn" onclick="resetBook()">再預約一次</button>
+      <button class="pbtn" onclick="custNav('history',document.getElementById('cn-history'))">查看我的預約</button>
+      <button class="sbtn" onclick="resetBook()">再預約一次</button>
     </div>
   </div>
 </div>
@@ -2073,9 +2074,12 @@ async function submitBook(){
     const payable=bookingPayablePrice(b);
     const tipEl=document.getElementById('success-line-tip');
     if(tipEl){
-      tipEl.innerHTML=created.lineBound
-        ? '📱 您已綁定 LINE，預約待確認與後續狀態通知已由系統排入發送。<br>也可隨時至「我的預約」查看最新進度。'
-        : '📱 預約已成功送出！您尚未綁定 LINE 個人通知，請至「我的預約」查看狀態或完成 LINE 綁定以接收預約狀態通知。';
+      const customerNoticeQueued=(created.notificationJobs||[]).some(key=>String(key).includes('__customer__'));
+      tipEl.innerHTML=!created.lineBound
+        ? '📱 預約已儲存。綁定 LINE 後，後續預約狀態有變動時就能收到通知，不需填寫 LINE ID。<br><button type="button" class="sbtn" onclick="showCustomerLineBindingOptions()">現在綁定 LINE</button>'
+        : customerNoticeQueued
+          ? '📱 本次 LINE 通知已排入處理，是否送達請以 LINE 實際收訊為準。<br>最新狀態可隨時在「我的預約」查看。'
+          : '📱 預約已儲存，但本次未排入 LINE 個人通知。請檢查通知是否關閉、官方帳號是否已封鎖。<br><button type="button" class="sbtn" onclick="showCustomerLineBindingOptions()">檢查 LINE 通知設定</button>';
     }
     toast('預約已送出，等待店家確認','sys','預約已建立');
     document.getElementById('success-msg').innerHTML=`<strong>${esc(cur.user.name)}</strong>，預約已送出！<br>店家確認後會依您的 LINE 綁定狀態通知您。`;
