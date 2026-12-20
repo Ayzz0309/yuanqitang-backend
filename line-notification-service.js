@@ -750,7 +750,9 @@ function createLineNotificationService({
     const snap = await bindingRef(customerId).get();
     const data = snap.exists ? snap.data() : null;
     const active = !!(data && data.status === 'active' && data.lineUserId);
+    const settings = await readSettings();
     return {
+      reminderAvailable: settings.enabled !== false && settings.enabledEvents.booking_reminder !== false && Number(settings.reminderLeadMinutes) > 0,
       bound: active,
       followStatus: active ? (data.followStatus || 'following') : 'unbound',
       notifyEnabled: active ? data.notifyEnabled !== false : false,

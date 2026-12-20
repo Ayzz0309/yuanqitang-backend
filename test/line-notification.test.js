@@ -177,6 +177,7 @@ function buildFixture({
   deliveryMode = 'dry_run',
   allowlistUserIds = '',
   cutoffAtIso = '',
+  reminderLeadMinutes = 120,
   nowMs = Date.parse('2026-12-08T02:00:00Z'),
   lineOverrides = {},
   migrateOnLogin = false,
@@ -198,6 +199,7 @@ function buildFixture({
     testStaffGroupId: 'G_STAFF_TEST',
     publicAppUrl: 'https://ayzz0309.github.io/yuanqitang-backend/',
     defaultDeliveryMode: deliveryMode,
+    defaultReminderLeadMinutes: reminderLeadMinutes,
     defaultAllowlistUserIds: allowlistUserIds,
     cutoffAtIso,
     authService,
@@ -1468,4 +1470,23 @@ test('Frontend sync fetches only current-tab data, prevents overlapping rounds, 
   assert.equal(stale401Res.discarded, true);
   assert.equal(env5.counts().logoutCalls, 0, 'stale 401 must not log out the new active account');
   assert.equal(env5.context.cur.user.id, 'manager');
+});
+
+
+test('Zero reminder lead disables scheduled reminders while immediate booking notices still deliver', async () => {
+  const f = buildFixture({ deliveryMode: 'live', reminderLeadMinutes: 0 });
+  await bindUser(f, { customer: CUST_A, lineUserId: 'U_LINE_A' });
+  const status = await f.lineService.getBindingStatus({customerId: CUST_A.id, password: CUST_A.password});
+  assert.equal(status.reminderAvailable, false);
+  await f.bookingWrite.createCustomerBooking({actor: CUST_A, booking: {id:'B_NO_REMINDER',dateKey:'2026-12-08',time:'15:00',bed:1,items:[FOOT_ITEM]}});
+  await f.lineService.processDueJobs();
+  await f.bookingWrite.acceptBooking({actor:MANAGER,bookingId:'B_NO_REMINDER',therapistId:'none'});
+  await f.lineService.processDueJobs();
+  const jobs = [...f.db.records.values()].filter(j=>j && j.bookingId==='B_NO_REMINDER' && j.recipientRole==='customer');
+  assert.equal(jobs.filter(j=>j.eventType==='booking_reminder').length,0);
+  assert.equal(jobs.filter(j=>j.eventType==='booking_created' && j.status==='accepted_by_line').length,1);
+  assert.equal(jobs.filter(j=>j.eventType==='booking_confirmed' && j.status==='accepted_by_line').length,1);
+  f.setNow(Date.parse('2026-12-08T07:00:00Z'));
+  const result = await f.lineService.processDueJobs();
+  assert.equal(result.processed,0);
 });
