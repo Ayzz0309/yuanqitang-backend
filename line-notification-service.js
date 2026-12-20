@@ -951,7 +951,7 @@ function createLineNotificationService({
         if (linkRes.ok && event.replyToken && channelAccessToken) {
           await api.replyMessage(event.replyToken, [{
             type: 'text',
-            text: '已完成元氣堂會員 LINE 通知綁定！之後預約確認、異動、取消與到店前提醒都會透過這裡通知您。'
+            text: '已完成元氣堂會員 LINE 通知綁定！之後預約建立、確認、異動與取消都會透過這裡通知您，不需要再次填寫 LINE ID。'
           }]).catch(() => {});
         }
       } else if (event.type === 'unfollow' && src.type === 'user' && src.userId) {

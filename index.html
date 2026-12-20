@@ -435,10 +435,6 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
           <input class="auth-inp" id="rc-phone" autocomplete="tel-national" placeholder="09xx-xxx-xxx" type="tel">
         </div>
         <div class="auth-inp-wrap">
-          <label class="auth-lbl" for="rc-line">LINE ID（選填）</label>
-          <input class="auth-inp" id="rc-line" placeholder="@your_line_id">
-        </div>
-        <div class="auth-inp-wrap">
           <label class="auth-lbl" for="rc-pw">設定密碼</label>
           <input class="auth-inp" id="rc-pw" autocomplete="new-password" placeholder="至少6位數" type="password">
         </div>
@@ -597,7 +593,7 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
     <div class="sc-lbl">確認您的資料</div>
     <div class="fg"><label class="flbl" for="cs3-name">姓名</label><input class="finp" id="cs3-name" readonly></div>
     <div class="fg"><label class="flbl" for="cs3-phone">手機</label><input class="finp" id="cs3-phone" readonly></div>
-    <div class="fg"><label class="flbl" for="cs3-line">LINE ID</label><input class="finp" id="cs3-line" readonly></div>
+    <div class="line-tip">已綁定 LINE 的會員，預約通知會自動傳至綁定帳號，不需再填 LINE ID。尚未綁定可至「我的預約」完成綁定。</div>
     <div class="fg"><label class="flbl" for="cs3-note">備註（選填）</label><input class="finp" id="cs3-note" placeholder=""></div>
     <button class="pbtn" onclick="cGoStep(4)">確認，看預約摘要 →</button>
     <button class="sbtn" onclick="cGoStep('2b')">← 返回</button>
@@ -1372,7 +1368,6 @@ async function loginEmp(){
 async function regCust(){
   const name=cleanText(document.getElementById('rc-name').value,80);
   const phone=cleanText(document.getElementById('rc-phone').value,30);
-  const line=cleanText(document.getElementById('rc-line').value,80);
   const pw=document.getElementById('rc-pw').value;
   const promoInput=(document.getElementById('rc-promo')||{}).value||'';
   if(!name||!phone||!pw){showErr('rc-err','請填寫所有必填欄位');return;}
@@ -1383,7 +1378,7 @@ async function regCust(){
   if(regBtn){regBtn.disabled=true;regBtn.textContent='建立帳號中…';}
   let u,sessionToken='',isNewMembership=true;
   try{
-    const regResult=await accountSupportRequest('/api/register/customer',{name,phone:customerPhoneKey(phone),lineId:line,password:pw});
+    const regResult=await accountSupportRequest('/api/register/customer',{name,phone:customerPhoneKey(phone),password:pw});
     u=regResult.account;sessionToken=regResult.sessionToken||'';isNewMembership=regResult.isNewMembership!==false;
     document.getElementById('rc-pw').value='';
   }catch(e){
@@ -1722,7 +1717,6 @@ function initCustApp(){
   renderCatPills(); renderSvcs(); renderCal(); renderTimes();
   document.getElementById('cs3-name').value=cur.user.name;
   document.getElementById('cs3-phone').value=cur.user.phone||'';
-  document.getElementById('cs3-line').value=cur.user.lineId||'';
   showStep(1);
 }
 
@@ -2081,7 +2075,7 @@ async function submitBook(){
     if(tipEl){
       tipEl.innerHTML=created.lineBound
         ? '📱 您已綁定 LINE，預約待確認與後續狀態通知已由系統排入發送。<br>也可隨時至「我的預約」查看最新進度。'
-        : '📱 預約已成功送出！您尚未綁定 LINE 個人通知，請至「我的預約」查看狀態或完成 LINE 綁定以接收確認與到店提醒。';
+        : '📱 預約已成功送出！您尚未綁定 LINE 個人通知，請至「我的預約」查看狀態或完成 LINE 綁定以接收預約狀態通知。';
     }
     toast('預約已送出，等待店家確認','sys','預約已建立');
     document.getElementById('success-msg').innerHTML=`<strong>${esc(cur.user.name)}</strong>，預約已送出！<br>店家確認後會依您的 LINE 綁定狀態通知您。`;
