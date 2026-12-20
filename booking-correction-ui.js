@@ -43,7 +43,8 @@ function previewExtraTime(){
     :'目前共 '+(base+extra)+' 分鐘。請輸入較少的加時分鐘，填 0 可取消全部加時。';
 }
 
-function correctionActor(){return {id:cur.user.id,password:cur.user.pw};}
+function correctionActor(){return (typeof cur!=='undefined'&&cur&&cur.sessionToken)?{id:cur.user.id}:{id:cur.user.id,password:cur.user.pw};}
+
 function correctionModal(){
   let el=document.getElementById('booking-correction-modal');
   if(!el){
@@ -146,7 +147,7 @@ function closeBookingCorrection(){
   if(draft?.returnFocus?.isConnected)draft.returnFocus.focus();
 }
 async function correctionRequest(path,payload){
-  const response=await fetch(LINE_CONFIG.backendUrl+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(25000)});
+  const headers={'Content-Type':'application/json'};if(typeof cur!=='undefined'&&cur&&cur.sessionToken)headers['Authorization']='Bearer '+cur.sessionToken;const response=await fetch(LINE_CONFIG.backendUrl+path,{method:'POST',headers,body:JSON.stringify(payload),signal:AbortSignal.timeout(25000)});
   const result=await response.json().catch(()=>({}));if(!response.ok)throw new Error(result.error||'更正儲存失敗');return result;
 }
 async function saveBookingCorrection(){

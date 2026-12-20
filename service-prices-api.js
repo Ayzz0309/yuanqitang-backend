@@ -65,10 +65,10 @@ async function readCatalog(db, tx) {
 }
 
 function installServicePriceRoutes({ app, db, authorizeBoss, limiter }) {
-  async function save(body) {
+  async function save(body, req) {
     const ref = currentRef(db);
     return db.runTransaction(async tx => {
-      const boss = await authorizeBoss(tx, body);
+      const boss = await authorizeBoss(tx, body, req);
       const service = defaults.find(row => row.id === body.serviceId);
       if (!service || !Number.isSafeInteger(body.revision) || body.revision < 0) {
         throw fail(400, 'INVALID_CATALOG_REQUEST', '請重新選擇服務並確認價目表版本');
@@ -93,7 +93,7 @@ function installServicePriceRoutes({ app, db, authorizeBoss, limiter }) {
   const route = action => async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
-      res.json({ ok: true, ...await action(req.body || {}) });
+      res.json({ ok: true, ...await action(req.body || {}, req) });
     } catch (error) {
       if (error.publicMessage && error.status) {
         return res.status(error.status).json({ code: error.message, error: error.publicMessage });
