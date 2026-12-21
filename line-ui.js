@@ -13,6 +13,7 @@ let authenticatedSyncTimer = null;
 let authenticatedSyncActive = false;
 let authenticatedSyncInFlight = false;
 let activeSyncAbortController = null;
+let staffNotifiedBookingIds = null;
 
 (function captureLineUrlParams() {
   if (typeof window === 'undefined' || !window.location) return;
@@ -58,6 +59,7 @@ function isSessionSnapshotCurrent(snap) {
 
 function bumpAuthSessionEpoch() {
   authSessionEpoch += 1;
+  staffNotifiedBookingIds = null;
   stopAuthenticatedSyncLoop();
   if (activeSyncAbortController) {
     try { activeSyncAbortController.abort(); } catch (e) {}
@@ -246,6 +248,33 @@ async function refreshCustomerBookingsAndRender(options = {}) {
   }
 }
 
+function seedStaffBookingNotifications(rows) {
+  staffNotifiedBookingIds = new Set((rows || []).map(b => b.id));
+}
+
+function rememberStaffBookingNotification(booking) {
+  if (staffNotifiedBookingIds && booking && booking.id) staffNotifiedBookingIds.add(booking.id);
+}
+
+function notifyStaffNewBookings(rows) {
+  if (!staffNotifiedBookingIds) {
+    seedStaffBookingNotifications(rows);
+    return;
+  }
+  const added = (rows || []).filter(b => b.id && !staffNotifiedBookingIds.has(b.id) && ['new', 'accepted'].includes(b.status));
+  (rows || []).forEach(rememberStaffBookingNotification);
+  if (!added.length || typeof toast !== 'function') return;
+  if (added.length > 3) {
+    toast('新增 ' + added.length + ' 筆預約，請查看待接單與已確認列表。', 'sys', '新預約通知');
+    return;
+  }
+  added.forEach(b => toast(
+    (b.name || '客人') + '｜' + (b.dateKey || b.date || '') + ' ' + (b.time || '') + '｜' + (b.svc || '')
+      + (b.status === 'new' ? '（待店家確認）' : '（已確認，請查看已確認列表）'),
+    'sys', b.bookingSource === 'manual' ? '手動新增預約' : '新預約通知'
+  ));
+}
+
 const STAFF_BOOKING_SYNC_TABS = new Set(['pending', 'accepted', 'today', 'timeline', 'liveboard', 'stats']);
 
 function planAuthenticatedSync(overrideTab) {
@@ -263,8 +292,8 @@ function planAuthenticatedSync(overrideTab) {
     if (tab === 'employees') {
       return { kind: 'emp_directory', scope: 'employees', tab };
     }
-    // manual、schedule、holidays、coupons、linelog 不在背景重抓全店預約或名單，避免表單輸入被重置與浪費額度
-    return { kind: 'none', tab, reason: 'tab_does_not_poll' };
+    // Keep new-booking alerts active without repainting editable forms.
+    return { kind: 'emp_bookings', tab };
   }
   if (cur.type === 'cust') {
     const historyEl = typeof document !== 'undefined' ? document.getElementById('cust-history') : null;
@@ -299,9 +328,10 @@ async function pollAuthenticatedDataOnce(options = {}) {
 
   try {
     const reqOpts = { sessionToken: snap.sessionToken, signal: controller ? controller.signal : undefined };
-    if (plan.kind === 'emp_bookings') {
+    if (plan.kind === 'emp_bookings' || plan.kind === 'emp_directory') {
       const bks = await fetchStaffBookings(reqOpts);
       if (!isSessionSnapshotCurrent(snap)) return { discarded: true };
+      notifyStaffNewBookings(bks);
       if (typeof bookings !== 'undefined' && typeof migrateBookingInMemory === 'function') {
         bookings = bks.map(migrateBookingInMemory).sort((a, b) => String(b.id || '').localeCompare(String(a.id || '')));
       }
@@ -310,7 +340,7 @@ async function pollAuthenticatedDataOnce(options = {}) {
       if (STAFF_BOOKING_SYNC_TABS.has(activeTab) && typeof renderStaffContent === 'function') {
         renderStaffContent();
       }
-      return { updated: 'emp_bookings', tab: activeTab };
+      if (plan.kind === 'emp_bookings') return { updated: 'emp_bookings', tab: activeTab };
     }
     if (plan.kind === 'emp_directory') {
       const dir = await fetchSessionDirectory(plan.scope, reqOpts);
@@ -417,6 +447,7 @@ function scheduleNextAuthenticatedSync(loopEpoch) {
 function startAuthenticatedSyncLoop() {
   stopAuthenticatedSyncLoop();
   if (typeof cur === 'undefined' || !cur || !cur.sessionToken) return;
+  if (cur.type === 'emp' && !staffNotifiedBookingIds) seedStaffBookingNotifications(typeof bookings !== 'undefined' ? bookings : []);
   authenticatedSyncActive = true;
   const loopEpoch = authSessionEpoch;
   scheduleNextAuthenticatedSync(loopEpoch);

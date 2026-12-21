@@ -338,7 +338,7 @@ input,button,select{font-family:'Noto Sans TC',sans-serif;}
 <script src="therapist-schedule.js?v=2.2.4"></script>
 <script defer src="booking-correction-ui.js?v=2.2.4"></script>
 <script defer src="account-support-ui.js?v=2.2.4"></script>
-<script defer src="line-ui.js?v=2.2.4.1"></script>
+<script defer src="line-ui.js?v=2.2.4.2"></script>
 <script defer src="service-prices-client.js?v=2.2.4"></script>
 <script defer src="service-prices-ui.js?v=2.2.4"></script>
 
@@ -3181,6 +3181,7 @@ async function submitManual(){
     };
     const created=await lineApiRequest('/api/bookings/manual',{actor:lineCurrentActor(),booking:manualPayload});
     b=created.booking;bookings.unshift(b);
+    if(typeof rememberStaffBookingNotification==='function')rememberStaffBookingNotification(b);
     let c=created.customer||customers.find(row=>storedPhone&&customerPhoneKey(row.phone)===customerPhoneKey(storedPhone));
     const wasMember=created.wasMember===true;let customerSaved=!!created.customer,welcomeNotice='';
     if(created.customer){
@@ -3192,7 +3193,7 @@ async function submitManual(){
       try{const welcomeResult=await claimWelcomeCouponForMember(c),welcome=welcomeResult.coupon;if(welcome){c.coupons=(c.coupons||[]).some(item=>item&&item.id===welcome.id)?c.coupons:[...(c.coupons||[]),welcome];welcomeNotice='，9 折體驗券已發送';}else if(welcomeResult.alreadyIssued)welcomeNotice='，此手機已領過體驗券';}
       catch(e){console.warn('新會員體驗券發送失敗',e);welcomeNotice='，體驗券發送待確認';}
     }
-    toast('✅ 已為 '+name+' 建立預約！'+(isNew?'（新客人）':isMember?'（會員）':'')+welcomeNotice+(b.custId&&b.custId!=='MANUAL'?'（已排入會員確認通知）':''),'sys','手動預約成功'); swStaffTab('accepted');
+    toast('✅ 已為 '+name+' 建立預約！'+(isNew?'（新客人）':isMember?'（會員）':'')+welcomeNotice+((created.notificationJobs||[]).some(key=>String(key).includes('__customer__'))?'（已排入會員確認通知）':''),'sys','手動預約成功'); swStaffTab('accepted');
   }catch(e){ if(e?.code==='therapist-conflict')alert(e.publicMessage);else if(e&&e.code==='bed-conflict')alert('剛剛有其他人先使用這個床位，請重新選擇'); else{console.error(e);alert('手動預約儲存失敗，請確認網路後再試');} }
 
   finally{endAction('manual');}

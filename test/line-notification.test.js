@@ -424,6 +424,7 @@ test('Lifecycle: accept -> 2h reminder -> reschedule cancels old reminder -> can
   f.fakeLine.sentPushes.length = 0;
 
   await f.bookingWrite.acceptBooking({ actor: MANAGER, bookingId: 'B_LIFE', therapistId: 'none' });
+  assert.notEqual(f.db.records.get('bookings/B_LIFE').bookingSource, 'manual', 'accepting an online booking must preserve its source');
   await f.lineService.processDueJobs();
   assert.equal(f.fakeLine.sentPushes.length, 1);
   assert.equal(f.fakeLine.sentPushes[0].to, 'U_LINE_A');
@@ -479,13 +480,17 @@ test('Lifecycle: accept -> 2h reminder -> reschedule cancels old reminder -> can
     booking: { id: 'B_WALKIN', name: '王小明', phone: '0911111111', dateKey: '2026-12-09', time: '14:00', bed: 1, items: [FOOT_ITEM] }
   });
   assert.equal(walkinRes.booking.custId, 'MANUAL');
-  assert.equal(walkinRes.notificationJobs.length, 0);
+  assert.equal(walkinRes.notificationJobs.length, 1);
   await f.lineService.processDueJobs();
   const walkinJobs = [...f.db.records.values()].filter(v => v && v.bookingId === 'B_WALKIN');
-  assert.equal(walkinJobs.length, 0);
+  assert.equal(walkinJobs.length, 1);
+  assert.equal(walkinJobs[0].recipientRole, 'staff_group');
+  assert.equal(f.fakeLine.sentPushes.filter(p => p.to === 'G_STAFF_REAL' && /手動新增預約/.test(p.messages[0].text)).length, 1);
+  await f.lineService.processDueJobs();
+  assert.equal(f.fakeLine.sentPushes.length, 1, 'manual internal notice must not resend on repeated drain');
   assert.equal(f.fakeLine.sentPushes.filter(p => p.to === 'U_LINE_A').length, 0);
 
-  // Explicit registered member manual booking (B_MEM_MAN) notifies once
+  // Explicit member manual booking sends one customer confirmation plus one staff notice
   f.fakeLine.sentPushes.length = 0;
   await f.bookingWrite.createManualBooking({
     actor: MANAGER,
@@ -493,7 +498,7 @@ test('Lifecycle: accept -> 2h reminder -> reschedule cancels old reminder -> can
   });
   await f.lineService.processDueJobs();
   const memManualJobs = [...f.db.records.values()].filter(v => v && v.bookingId === 'B_MEM_MAN' && v.eventType === 'booking_confirmed');
-  assert.equal(memManualJobs.length, 1);
+  assert.equal(memManualJobs.length, 2);
   assert.equal(memManualJobs[0].status, 'accepted_by_line');
   assert.equal(f.fakeLine.sentPushes.filter(p => p.to === 'U_LINE_A').length, 1);
 
@@ -1366,26 +1371,26 @@ test('Frontend sync fetches only current-tab data, prevents overlapping rounds, 
   await env1.context.pollAuthenticatedDataOnce();
   assert.deepEqual(requested.map(r => r.path), ['/api/bookings/staff-list']);
 
-  // customers tab -> ONLY /api/auth/directory { scope: 'customers' }
+  // customers tab -> booking alerts plus /api/auth/directory { scope: 'customers' }
   requested.length = 0;
   env1.context.staffTab = 'customers';
   await env1.context.pollAuthenticatedDataOnce();
-  assert.deepEqual(requested.map(r => [r.path, r.body]), [['/api/auth/directory', { scope: 'customers' }]]);
+  assert.deepEqual(requested.map(r => [r.path, r.body]), [['/api/bookings/staff-list', {}], ['/api/auth/directory', { scope: 'customers' }]]);
 
-  // employees tab -> ONLY /api/auth/directory { scope: 'employees' }
+  // employees tab -> booking alerts plus /api/auth/directory { scope: 'employees' }
   requested.length = 0;
   env1.context.staffTab = 'employees';
   await env1.context.pollAuthenticatedDataOnce();
-  assert.deepEqual(requested.map(r => [r.path, r.body]), [['/api/auth/directory', { scope: 'employees' }]]);
+  assert.deepEqual(requested.map(r => [r.path, r.body]), [['/api/bookings/staff-list', {}], ['/api/auth/directory', { scope: 'employees' }]]);
 
-  // manual / schedule / holidays / coupons / linelog -> ZERO polling requests
+  // Form tabs keep booking alerts active without repainting the form
   requested.length = 0;
   for (const idleTab of ['manual', 'schedule', 'holidays', 'coupons', 'linelog']) {
     env1.context.staffTab = idleTab;
     const res = await env1.context.pollAuthenticatedDataOnce();
-    assert.equal(res.skipped, 'tab_does_not_poll');
+    assert.equal(res.updated, 'emp_bookings');
   }
-  assert.equal(requested.length, 0);
+  assert.equal(requested.length, 5);
 
   // 2. Non-overlapping polling & serial setTimeout chaining
   let resolveRound1;
@@ -1489,4 +1494,48 @@ test('Zero reminder lead disables scheduled reminders while immediate booking no
   f.setNow(Date.parse('2026-12-08T07:00:00Z'));
   const result = await f.lineService.processDueJobs();
   assert.equal(result.processed,0);
+});
+
+test('Staff alerts detect new online/manual bookings on form tabs without resets, repeats, or historical alerts', async () => {
+  let rows = [{id:'OLD',status:'new'}];
+  const notices=[];
+  let renders=0;
+  const context=vm.createContext({
+    LINE_CONFIG:{backendUrl:'https://example.invalid'},
+    cur:{type:'emp',sessionToken:'staff-token',user:{id:'boss',role:'boss'}},
+    staffTab:'manual',bookings:rows,document:{visibilityState:'visible',getElementById:()=>null},
+    AbortController,URLSearchParams,Date,Set,Map,
+    fetch:async()=>({ok:true,status:200,json:async()=>({bookings:rows})}),
+    migrateBookingInMemory:b=>b,renderStaffNav:()=>{},renderStaffContent:()=>{renders++;},
+    toast:(message,type,title)=>notices.push({message,title}),
+    setTimeout:()=>1,clearTimeout:()=>{}
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'..','line-ui.js'),'utf8'),context);
+  context.startAuthenticatedSyncLoop();
+  await context.pollAuthenticatedDataOnce();
+  assert.equal(notices.length,0,'initial existing bookings are not new alerts');
+  rows=[...rows,{id:'ONLINE',status:'new',name:'測試客',dateKey:'2026-12-09',time:'15:00',svc:'測試服務'},
+    {id:'MANUAL',status:'accepted',bookingSource:'manual',name:'手動測試客'}];
+  await context.pollAuthenticatedDataOnce();
+  assert.equal(notices.length,2);
+  assert.equal(notices[1].title,'手動新增預約');
+  assert.match(notices[0].message,/待店家確認/);
+  assert.equal(renders,0,'polling must not repaint the manual form');
+  await context.pollAuthenticatedDataOnce();
+  assert.equal(notices.length,2,'repeated poll must not repeat alerts');
+  context.rememberStaffBookingNotification({id:'OWN'});
+  rows.push({id:'OWN',status:'accepted',bookingSource:'manual'});
+  await context.pollAuthenticatedDataOnce();
+  assert.equal(notices.length,2,'the saving device already showed a success toast');
+  context.document.visibilityState='hidden';
+  rows.push({id:'HIDDEN',status:'new'});
+  await context.pollAuthenticatedDataOnce();
+  assert.equal(notices.length,2);
+  context.document.visibilityState='visible';
+  await context.pollAuthenticatedDataOnce();
+  assert.equal(notices.length,3,'new bookings surface when returning to the page');
+  context.bumpAuthSessionEpoch();
+  context.startAuthenticatedSyncLoop();
+  await context.pollAuthenticatedDataOnce();
+  assert.equal(notices.length,3,'re-login does not replay old bookings');
 });

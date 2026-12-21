@@ -231,6 +231,8 @@ function buildStaffGroupMessage(eventType, context) {
   const ref = cleanId(booking.id, 40) || '單據';
 
   switch (eventType) {
+    case 'booking_confirmed':
+      return `【元氣堂內部｜手動新增預約】編號 ${ref}｜${guest}｜${when}｜${service}（已確認）。請至後台已確認列表查看：${portal}`;
     case 'booking_created':
       return `【元氣堂內部｜待接單】編號 ${ref}｜${guest}｜${when}｜${service}。請至後台接單：${portal}`;
     case 'booking_rescheduled': {
@@ -479,6 +481,7 @@ function createLineNotificationService({
 
     const shouldNotifyStaff = (
       (eventType === 'booking_created')
+      || (eventType === 'booking_confirmed' && booking.bookingSource === 'manual' && !previousBooking)
       || (eventType === 'booking_cancelled' && actorRole === 'customer')
       || (eventType === 'booking_rescheduled')
     );
