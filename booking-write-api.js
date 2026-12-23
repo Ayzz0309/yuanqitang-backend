@@ -1,5 +1,6 @@
 'use strict';
 
+const { createStaffList } = require('./staff-live-list');
 const crypto = require('node:crypto');
 const C = require('./booking-correction');
 const staffSchedule = require('./therapist-schedule');
@@ -917,6 +918,12 @@ function createBookingWriteService({ db, lineService = null, authService = null,
     return { bookings };
   }
 
+  const readStaffBookings = createStaffList(db, 'bookings', snap =>
+    (snap.docs || [])
+      .map(doc => ({ ...doc.data(), id: doc.id }))
+      .sort((a, b) => String(b.id || '').localeCompare(String(a.id || '')))
+  );
+
   // Authenticated read: employees receive store bookings for operational tabs.
   async function listStaffBookings(body = {}, req = null) {
     requireDb();
@@ -924,11 +931,7 @@ function createBookingWriteService({ db, lineService = null, authService = null,
     if (actor.kind !== 'employee') {
       throw fail(403, 'EMPLOYEE_ONLY', '此查詢僅限員工帳號使用');
     }
-    const snap = await db.collection('bookings').get();
-    const bookings = (snap.docs || [])
-      .map(doc => ({ ...doc.data(), id: doc.id }))
-      .sort((a, b) => String(b.id || '').localeCompare(String(a.id || '')));
-    return { bookings };
+    return { bookings: await readStaffBookings() };
   }
 
   // Authenticated anonymized availability for time/bed/therapist selection: ZERO customer PII.

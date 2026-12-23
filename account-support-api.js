@@ -1,4 +1,5 @@
 'use strict';
+const { createStaffList } = require('./staff-live-list');
 const crypto = require('node:crypto');
 const { createAuthSessionService } = require('./auth-session-service');
 
@@ -563,6 +564,10 @@ function createAccountSupportService({ db, managementCode, authService = null, c
     return auth.revokeSession(token);
   }
 
+  const publicRows = snap => (snap.docs || []).map(publicAccount);
+  const readEmployees = createStaffList(db, 'employees', publicRows);
+  const readCustomers = createStaffList(db, 'customers', publicRows);
+
   async function directory(body = {}, req) {
     ready();
     const actor = await auth.authenticateAnySession(req, body);
@@ -575,35 +580,11 @@ function createAccountSupportService({ db, managementCode, authService = null, c
     if (scope === 'self') {
       return { kind: 'employee', scope: 'self', self: selfAccount };
     }
-    if (scope === 'employees') {
-      const empSnap = await db.collection('employees').get();
-      return {
-        kind: 'employee',
-        scope: 'employees',
-        self: selfAccount,
-        employees: (empSnap.docs || []).map(publicAccount)
-      };
-    }
-    if (scope === 'customers') {
-      const custSnap = await db.collection('customers').get();
-      return {
-        kind: 'employee',
-        scope: 'customers',
-        self: selfAccount,
-        customers: (custSnap.docs || []).map(publicAccount)
-      };
-    }
-    const [empSnap, custSnap] = await Promise.all([
-      db.collection('employees').get(),
-      db.collection('customers').get()
-    ]);
-    return {
-      kind: 'employee',
-      scope: 'all',
-      self: selfAccount,
-      employees: (empSnap.docs || []).map(publicAccount),
-      customers: (custSnap.docs || []).map(publicAccount)
-    };
+    const directory = { kind: 'employee', scope, self: selfAccount };
+    if (scope === 'employees') return { ...directory, employees: await readEmployees() };
+    if (scope === 'customers') return { ...directory, customers: await readCustomers() };
+    const [employees, customers] = await Promise.all([readEmployees(), readCustomers()]);
+    return { ...directory, employees, customers };
   }
 
   return {
@@ -628,7 +609,21 @@ function installAccountSupportRoutes({ app, service, loginLimiter, readLimiter, 
 
     res.setHeader('Cache-Control', 'no-store');
     try { res.status(successStatus).json({ ok: true, ...await action(req.body || {}, req) }); }
-    catch (error) { res.status(error.status || 500).json({ error: error.publicMessage || '帳號服務暫時無法使用，請稍後再試', code: error.status ? (error.code || error.message) : 'ACCOUNT_SERVICE_FAILED' }); }
+    catch (error) {
+      if (error.status && error.publicMessage) {
+        return res.status(error.status).json({ error: error.publicMessage, code: error.code || error.message });
+      }
+      // No raw database messages, account names, credentials or tokens in logs.
+      console.error('[account] request failed', action.name, Number.isInteger(error.code) ? error.code : 'unknown');
+      if (error.code === 8 && /quota exceeded|daily limit|quota limit/i.test(error.message)) {
+        res.setHeader('Retry-After', '300');
+        return res.status(503).json({
+          code: 'DATABASE_QUOTA_EXCEEDED',
+          error: '系統資料庫額度已用完，暫時無法操作。請稍後再試，無需重設密碼。'
+        });
+      }
+      return res.status(500).json({ error: '帳號服務暫時無法使用，請稍後再試', code: 'ACCOUNT_SERVICE_FAILED' });
+    }
   };
   app.post('/api/auth/login', loginLimiter, route(service.login));
   app.post('/api/auth/me', sessionRead, route(service.me));
