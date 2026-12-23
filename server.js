@@ -66,7 +66,23 @@ try {
   if (serviceAccountJson) {
     initializeApp({ credential: cert(JSON.parse(serviceAccountJson)) });
     firestore = getFirestore();
-    console.log('Firebase Admin 已連線');
+    console.log('Firebase Admin initialized');
+    // Initializing the SDK does not verify database access. Warm one public
+    // settings read without delaying listen() or recording any document data.
+    if (require.main === module) {
+      firestore.collection('settings').doc('appConfig').get().then(
+        () => console.log('[firestore] startup read OK'),
+        error => {
+          const code = Number.isInteger(error.code) ? error.code : 'unknown';
+          const reason = /quota exceeded|daily limit|quota limit/i.test(error.message) ? 'quota'
+            : /invalid_grant/i.test(error.message) ? 'invalid_grant'
+            : /permission denied|insufficient permissions/i.test(error.message) ? 'permission'
+            : /free tier|billing/i.test(error.message) ? 'billing'
+            : /deadline|timed out/i.test(error.message) ? 'timeout' : 'other';
+          console.error('[firestore] startup read failed', { code, reason });
+        }
+      );
+    }
   } else {
     console.warn('尚未設定 FIREBASE_SERVICE_ACCOUNT_JSON，員工註冊 API 將停用');
   }
