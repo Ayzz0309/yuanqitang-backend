@@ -224,7 +224,7 @@ async function bindUser(f, { customer, lineUserId }) {
     }]
   });
   await f.lineService.handleWebhook({ rawBody: reqPayload.raw, signature: reqPayload.signature, body: reqPayload.body });
-  const replyText = f.fakeLine.sentReplies.at(-1).messages[0].text;
+  const replyText = memberActions(f.fakeLine.sentReplies.at(-1).messages[0]).find(a => a.label === '登入並確認綁定').uri;
   const m = /\?lineBind=([A-Za-z0-9_-]+)/.exec(replyText);
   assert.ok(m, 'handoff URL issued in reply');
   const prepared = await f.lineService.prepareAccountLink({
@@ -1538,4 +1538,161 @@ test('Staff alerts detect new online/manual bookings on form tabs without resets
   context.startAuthenticatedSyncLoop();
   await context.pollAuthenticatedDataOnce();
   assert.equal(notices.length,3,'re-login does not replay old bookings');
+});
+
+function memberActions(message) {
+  const out = [];
+  JSON.stringify(message, (k, v) => {
+    if (k === 'action') out.push(v);
+    return v;
+  });
+  return out;
+}
+
+async function memberEvent(f, input, extra = {}) {
+  const msg = typeof input === 'string' ? { type: 'message', message: { type: 'text', text: input } } : input;
+  const event = { webhookEventId: crypto.randomUUID(), replyToken: 'test_reply',
+    source: { type: 'user', userId: 'U_LINE_A' }, ...msg, ...extra };
+  const { raw, signature, body } = signBody({ events: [event] });
+  const count = f.fakeLine.sentReplies.length;
+  await f.lineService.handleWebhook({ rawBody: raw, signature, body });
+  return f.fakeLine.sentReplies[count]?.messages[0];
+}
+
+test('Private welcome, menu, postback, deduplication, renewal and consent keep binding personal', async () => {
+  const f = buildFixture();
+  const welcome = await memberEvent(f, { type: 'follow' });
+  assert.equal(welcome.type, 'flex');
+  assert.match(welcome.altText, /歡迎加入/);
+  assert.doesNotMatch(JSON.stringify(welcome), /lineBind=|U_LINE_A/);
+  const keys = memberActions(welcome);
+  const bind = keys.find(a => a.label === '綁定會員');
+  assert.deepEqual(bind, {type:'postback', label:'綁定會員', data:'yqt:v1:bind'});
+  assert.equal(keys.find(a => a.label === '我的預約').uri, 'https://ayzz0309.github.io/yuanqitang-backend/?view=my-bookings');
+  const event = { type: 'postback', postback: { data: bind.data }, webhookEventId: 'bind_once' };
+  const first = await memberEvent(f, event);
+  const getId = msg => new URL(memberActions(msg)[0].uri).searchParams.get('lineBind');
+  const handoffId = getId(first);
+  assert.ok(handoffId);
+  assert.doesNotMatch(first.altText, /lineBind|U_LINE_A/);
+  assert.equal(await memberEvent(f, event), undefined);
+  const renewal = memberActions(first).find(a => a.label === '重新取得連結');
+  const renewed = await memberEvent(f, { type:'postback', postback:{data: renewal.data} });
+  assert.notEqual(getId(renewed), handoffId);
+  assert.equal(f.db.records.has('lineBindings/CA'), false);
+  await assert.rejects(f.lineService.prepareAccountLink({ handoffId, confirmConsent: false }), {code: 'CONSENT_REQUIRED'});
+  assert.equal(f.fakeLine.sentPushes.length, 0);
+});
+
+test('Bound customers can check status and return without exposing identity or issuing extra sessions', async () => {
+  const f = buildFixture();
+  await bindUser(f, {customer: CUST_A, lineUserId: 'U_LINE_A'});
+  assert.match(f.fakeLine.sentReplies.at(-1).messages[0].altText, /已完成會員綁定/);
+  const count = () => [...f.db.records.keys()].filter(k => k.startsWith('lineLinkSessions/')).length;
+  const before = count();
+  for (const input of ['選單', '綁定會員', '查詢綁定', {type:'follow'}]) {
+    const card = await memberEvent(f, input);
+    assert.match(JSON.stringify(card), /已綁定/);
+    assert.doesNotMatch(JSON.stringify(card), /lineBind=|U_LINE_A|王小明|0911111111/);
+  }
+  assert.equal(count(), before);
+  const other = await memberEvent(f, '綁定狀態', { source:{type:'user', userId:'U_LINE_B'} });
+  assert.match(other.altText, /尚未綁定/);
+});
+
+test('Menu ignores groups, rooms, ordinary chat, unknown actions, standby and missing reply tokens', async () => {
+  const f = buildFixture();
+  for (const extra of [{source:{type:'group', groupId:'G', userId:'U'}}, {source:{type:'room', userId:'U'}},
+    {mode:'standby'}, {replyToken:null}, {source:{type:'user'}}]) {
+    assert.equal(await memberEvent(f, '綁定會員', extra), undefined);
+    assert.equal(await memberEvent(f, {type:'postback', postback:{data:'yqt:v1:bind'}}, extra), undefined);
+  }
+  assert.equal(await memberEvent(f, '方便幫我改期嗎？'), undefined);
+  assert.equal(await memberEvent(f, {type:'postback', postback:{data:'yqt:v1:bind:other'} }), undefined);
+  assert.equal([...f.db.records.keys()].some(k => k.startsWith('lineLinkSessions/')), false);
+  assert.equal(f.fakeLine.sentReplies.length, 0);
+});
+
+test('Published prices are read on demand, complete, bounded and never replaced by stale defaults on error', async () => {
+  const f = buildFixture();
+  const ref = f.db.collection('servicePrices').doc('current');
+  await ref.set({revision:1, overrides:{1:[{l:'60分',p:1234}]}});
+  const card = await memberEvent(f, '價目表');
+  const json = JSON.stringify(card);
+  assert.equal(card.contents.type, 'carousel');
+  assert.match(json, /1,234 元/);
+  for (const service of require('../service-catalog')) assert.ok(json.includes(service.name));
+  assert.ok(Buffer.byteLength(json) < 50000);
+  assert.ok(card.contents.contents.every(b => Buffer.byteLength(JSON.stringify(b)) < 30000));
+  await ref.set({revision:-1, overrides:{}});
+  const error = await memberEvent(f, { type:'postback', postback:{data:'yqt:v1:prices'} });
+  assert.match(error.altText, /暫時無法使用/);
+  assert.doesNotMatch(JSON.stringify(error), /1,234|CATALOG_INVALID|全背/);
+});
+
+test('Booking, map, phone and cancellation actions only navigate and never edit a reservation', async () => {
+  const f = buildFixture({seed:{'bookings/test': {status:'confirmed'}}});
+  const cancel = await memberEvent(f, '取消預約');
+  assert.match(cancel.altText, /不會更動/);
+  assert.match(memberActions(cancel)[0].uri, /view=my-bookings/);
+  assert.equal(f.db.records.get('bookings/test').status, 'confirmed');
+  const store = memberActions(await memberEvent(f, '門市資訊'));
+  assert.ok(store.some(a => a.uri?.startsWith('tel:')));
+  assert.ok(store.some(a => a.uri?.startsWith('https://www.google.com/maps/')));
+  assert.equal(memberActions(await memberEvent(f, '預約'))[0].uri, 'https://ayzz0309.github.io/yuanqitang-backend/');
+  assert.deepEqual(memberActions(await memberEvent(f, ' MENU ')), memberActions(await memberEvent(f, '選單')));
+});
+
+test('Concurrent delivery of one signed binding event produces only one handoff', async () => {
+  const f = buildFixture();
+  const event = { webhookEventId:'same_click', type:'postback', postback:{data:'yqt:v1:bind'} };
+  await Promise.all([memberEvent(f, event), memberEvent(f, event)]);
+  assert.equal(f.fakeLine.sentReplies.length, 1);
+  assert.equal([...f.db.records.keys()].filter(k => k.startsWith('lineLinkSessions/')).length, 1);
+});
+
+test('If LINE rejects a card field, only a private fallback is attempted with the same handoff', async () => {
+  const f = buildFixture();
+  const capture = f.fakeLine.replyMessage;
+  let original;
+  f.fakeLine.replyMessage = async (token, messages) => {
+    if (messages[0].type === 'flex') {
+      original = memberActions(messages[0])[0].uri;
+      throw Object.assign(new Error('bad flex'), {response:{status:400,data:{details:[{property:'messages[0]'}]}}});
+    }
+    return capture(token, messages);
+  };
+  const result = await memberEvent(f, '綁定會員');
+  assert.equal(result.type, 'text');
+  assert.ok(original && result.text.endsWith(original));
+  assert.equal(f.fakeLine.sentReplies.length, 1);
+});
+
+test('Customer must explicitly confirm consent and can close the modal without binding', async () => {
+  const modal = {classList:{add(){},remove(){}}};
+  const body = {};
+  const nodes = {'line-bind-modal':modal, 'line-bind-modal-body':body,
+    'line-bind-consent': {checked:false}, 'line-bind-err': {classList:{remove(){}}}};
+  const ctx = vm.createContext({window:{location:{search:'?lineBind=fake'}}, URLSearchParams,
+    cur:{type:'cust',user:{id:'CA',name:'Test'}}, esc:String,
+    document:{getElementById: id => nodes[id]}});
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'..','line-ui.js'),'utf8'),ctx);
+  ctx.openLineBindConfirmModal();
+  assert.match(body.innerHTML, /id="line-bind-consent">/);
+  await ctx.confirmLineAccountLink();
+  assert.match(nodes['line-bind-err'].textContent, /請先勾選/);
+  ctx.closeLineBindModal();
+  assert.equal(vm.runInContext('pendingLineBindHandoff',ctx), null);
+});
+
+test('A failed reply releases the menu claim so a later redelivery can retry', async () => {
+  const f = buildFixture();
+  const send = f.fakeLine.replyMessage;
+  const event = { webhookEventId: 'retry_menu', type:'postback', postback:{data:'yqt:v1:menu'} };
+  f.fakeLine.replyMessage = async () => { throw new Error('reply failed'); };
+  await assert.rejects(memberEvent(f,event), /reply failed/);
+  f.fakeLine.replyMessage = send;
+  assert.equal((await memberEvent(f,event)).type, 'flex');
+  assert.equal(await memberEvent(f,event), undefined);
+  assert.equal(f.fakeLine.sentReplies.length, 1);
 });

@@ -2,6 +2,8 @@
 
 const crypto = require('node:crypto');
 const axios = require('axios');
+const { command, createMemberMenu } = require('./line-member-menu');
+const { readCatalog } = require('./service-prices-api');
 const C = require('./booking-correction');
 const { createAuthSessionService } = require('./auth-session-service');
 
@@ -269,6 +271,9 @@ function createLineNotificationService({
   clock = Date.now,
   uuid = () => crypto.randomUUID()
 }) {
+  const cards = createMemberMenu({
+    home: normalizeUrl(publicAppUrl), bookings: myBookingsUrl(publicAppUrl), phone: storePhone
+  });
   const api = lineClient || createLineHttpClient({ channelAccessToken, httpClient });
   const auth = authService || createAuthSessionService({ db, clock });
   const envDeliveryMode = VALID_DELIVERY_MODES.has(defaultDeliveryMode) ? defaultDeliveryMode : 'dry_run';
@@ -743,7 +748,7 @@ function createLineNotificationService({
         lineReminderEnabled: prevBinding.reminderEnabled !== false,
         lineBoundAt: boundAtIso
       });
-      return { ok: true, customerId: nonceDoc.customerId };
+      return { ok: true, customerId: nonceDoc.customerId, notifyEnabled: prevBinding.notifyEnabled !== false };
     });
   }
 
@@ -895,6 +900,56 @@ function createLineNotificationService({
     });
   }
 
+  // Read only the two private binding records. Never send a customer ID,
+  // booking, name, phone number or LINE ID back to the chat.
+  async function memberBinding(userId) {
+    const index = (await userIndexRef(userId).get()).data();
+    if (index?.status !== 'active' || !index.customerId) return null;
+    const binding = (await bindingRef(index.customerId).get()).data();
+    if (binding?.status !== 'active' || !safeEqual(binding.lineUserId, userId)) return null;
+    return { notifyEnabled: binding.notifyEnabled !== false };
+  }
+
+  async function replyCard(token, card, fallback = card.altText) {
+    try {
+      await api.replyMessage(token, [card]);
+    } catch (err) {
+      // Only retry a rejected message payload, never an ambiguous send.
+      if (err.response?.status !== 400 || !err.response.data?.details?.some(d => d.property?.includes('messages'))) throw err;
+      await api.replyMessage(token, [{ type: 'text', text: fallback }]);
+    }
+  }
+
+  async function replyToMember(event, key) {
+    const userId = event.source.userId;
+    let card;
+    let fallback;
+    let status = 'replied';
+    try {
+      if (key === 'prices') {
+        card = cards.prices((await readCatalog(db)).services);
+      } else if (key === 'menu' || key === 'bind' || key === 'status') {
+        const binding = await memberBinding(userId);
+        if (key === 'menu') card = cards.menu(!!binding);
+        else if (key === 'status' || binding) card = cards.binding(binding);
+        else {
+          const { linkUrl } = await createLinkHandoffForUser(userId, null);
+          card = cards.handoff(linkUrl);
+          fallback = '請在 10 分鐘內登入會員並確認綁定，連結請勿轉傳。\\n' + linkUrl;
+          status = 'handoff_issued';
+        }
+      } else {
+        card = cards.info(key);
+      }
+    } catch {
+      // Do not return a stale catalog or expose provider errors.
+      card = cards.unavailable(key);
+      status = 'unavailable';
+    }
+    await replyCard(event.replyToken, card, fallback);
+    return status;
+  }
+
   async function handleWebhook({ rawBody, signature, body }) {
     if (!channelSecret) throw fail(503, 'LINE_SECRET_MISSING', 'LINE_CHANNEL_SECRET 尚未設定');
     if (!verifySignature(rawBody, signature)) throw fail(401, 'INVALID_SIGNATURE', 'LINE 簽章驗證失敗');
@@ -921,10 +976,15 @@ function createLineNotificationService({
         || sha256Hex(JSON.stringify(event || {}));
       const eventDocId = sanitizeJobKey(`evt_${eventId}`);
       const eventRef = db.collection('lineWebhookEvents').doc(eventDocId);
+      const key = command(event);
 
       const claimed = await db.runTransaction(async tx => {
         const snap = await tx.get(eventRef);
-        if (snap.exists && snap.data().status === 'processed') {
+        // A redelivery may arrive before the first LINE reply finishes.
+        // Only lease menu events. A crashed handler can be retried after expiry.
+        const previous = snap.exists ? snap.data() : null;
+        if (previous?.status === 'processed' ||
+            (key && previous?.status === 'received' && previous.menuLeaseUntilMs > nowMs)) {
           return false;
         }
         tx.set(eventRef, {
@@ -934,6 +994,7 @@ function createLineNotificationService({
           timestamp: Number(event && event.timestamp) || nowMs,
           redelivery: !!(event && event.deliveryContext && event.deliveryContext.isRedelivery),
           status: 'received',
+          ...(key ? { menuLeaseUntilMs: nowMs + 30000 } : {}),
           receivedAt: nowIso
         });
         return true;
@@ -947,15 +1008,15 @@ function createLineNotificationService({
 
       let outcome = { eventId, type: event.type, status: 'ignored' };
       const src = event.source || {};
+      const canReply = src.type === 'user' && src.userId && event.replyToken && channelAccessToken && event.mode !== 'standby';
 
       if (event.type === 'accountLink') {
         const linkRes = await completeAccountLinkEvent(event);
         outcome = { eventId, type: 'accountLink', ...linkRes };
-        if (linkRes.ok && event.replyToken && channelAccessToken) {
-          await api.replyMessage(event.replyToken, [{
-            type: 'text',
-            text: '已完成元氣堂會員 LINE 通知綁定！之後預約建立、確認、異動與取消都會透過這裡通知您，不需要再次填寫 LINE ID。'
-          }]).catch(() => {});
+        if (canReply && linkRes.ok) {
+          await replyCard(event.replyToken, cards.binding({ notifyEnabled: linkRes.notifyEnabled }, true)).catch(() => {});
+        } else if (canReply && ['nonce_expired', 'invalid_link_result'].includes(linkRes.reason)) {
+          await replyCard(event.replyToken, cards.unavailable('bind')).catch(() => {});
         }
       } else if (event.type === 'unfollow' && src.type === 'user' && src.userId) {
         const res = await handleFollowChange(src.userId, false);
@@ -963,17 +1024,16 @@ function createLineNotificationService({
       } else if (event.type === 'follow' && src.type === 'user' && src.userId) {
         const res = await handleFollowChange(src.userId, true);
         outcome = { eventId, type: 'follow', ...res };
-        if (!res.matched && event.replyToken && channelAccessToken) {
-          await api.replyMessage(event.replyToken, [{
-            type: 'text',
-            text: '歡迎加入元氣堂！輸入「綁定會員」即可綁定您的預約帳號，接收專屬預約確認與到店提醒。'
-          }]).catch(() => {});
+        if (canReply) {
+          await replyCard(event.replyToken, cards.menu(res.matched, true));
         }
-      } else if (event.type === 'message' && src.type === 'user' && src.userId && event.message && event.message.type === 'text') {
-        const text = String(event.message.text || '').trim();
-        if (/^(綁定會員|會員綁定|綁定通知|綁定)$/i.test(text)) {
-          const handoff = await createLinkHandoffForUser(src.userId, event.replyToken);
-          outcome = { eventId, type: 'bind_request', status: 'handoff_issued', hasUrl: !!handoff.linkUrl };
+      } else if (canReply && key) {
+        try {
+          const status = await replyToMember(event, key);
+          outcome = { eventId, type: key + '_request', status };
+        } catch (err) {
+          await eventRef.set({ status: 'reply_failed', menuLeaseUntilMs: 0 }, { merge: true });
+          throw err;
         }
       } else if (src.type === 'group' && src.groupId) {
         outcome = { eventId, type: event.type, status: 'group_observed', groupSuffix: String(src.groupId).slice(-6) };
@@ -992,13 +1052,11 @@ function createLineNotificationService({
       outcomes.push(outcome);
     }
 
-    const currentSettings = await readSettings();
     await settingsRef().set({
-      ...currentSettings,
       lastWebhookSuccessAt: nowIso,
       lastWebhookEventAt: nowIso,
       updatedAt: nowIso
-    });
+    }, { merge: true });
 
     if (webhookForwardUrl && rawBody) {
       httpClient.post(webhookForwardUrl, rawBody, {

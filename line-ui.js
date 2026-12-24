@@ -585,7 +585,7 @@ function renderCustomerLineCard(errorMsg) {
   if (!bound) {
     bodyHtml = '<div style="font-size:12px;color:var(--text2);line-height:1.75;margin-top:8px">'
       + '綁定後即可在 LINE 收到預約建立、確認、改期與取消通知；未綁定仍可正常使用線上預約。<br>'
-      + '<strong>綁定方式：</strong>加入元氣堂 LINE 官方帳號後，在私訊中輸入「<strong>綁定會員</strong>」，點擊回覆連結即可完成本人驗證綁定。'
+      + '<strong>綁定方式：</strong>加入元氣堂 LINE 官方帳號，在聊天室點「<strong>綁定會員</strong>」，或直接輸入「綁定會員」。請在 10 分鐘內登入並確認，收到綁定成功訊息就完成了。連結過期可回聊天室重新取得。'
       + '</div>' + addFriendBtn;
   } else {
     bodyHtml = '<div style="font-size:12px;color:var(--text2);line-height:1.8;margin-top:8px">'
@@ -667,11 +667,11 @@ function openLineBindConfirmModal() {
   document.getElementById('line-bind-modal-body').innerHTML =
     '<div class="modal-title"><span>確認綁定 LINE 預約通知</span><button class="modal-close" onclick="closeLineBindModal()">✕</button></div>'
     + '<div style="font-size:13px;line-height:1.8;color:var(--text2);margin-bottom:12px">'
-    + '即將將目前的元氣堂會員帳號「<strong>' + esc(cur.user.name) + '</strong>」與您的 LINE 帳號進行一對一綁定。<br>'
-    + '綁定後僅用於傳送預約建立、確認、改期、取消與婉拒通知，不會傳送廣告群發，並可隨時在會員頁解除綁定。'
+    + '請確認「<strong>' + esc(cur.user.name) + '</strong>」是您的元氣堂會員帳號，再與目前的 LINE 帳號綁定。若帳號不符，請先登出並切換會員。<br>'
+    + '綁定後可接收預約通知，不會傳送廣告。您可以隨時在「我的預約」調整通知或解除綁定。'
     + '</div>'
     + '<label style="display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.6;margin-bottom:14px;cursor:pointer">'
-    + '<input type="checkbox" id="line-bind-consent" checked> <span>我確認本人操作，並同意透過元氣堂 LINE 官方帳號接收預約狀態通知。</span>'
+    + '<input type="checkbox" id="line-bind-consent"> <span>我確認本人操作，並同意透過元氣堂 LINE 官方帳號接收預約狀態通知。</span>'
     + '</label>'
     + '<div id="line-bind-err" class="auth-err hidden" style="margin-bottom:10px"></div>'
     + '<button type="button" class="auth-submit" id="line-bind-submit" onclick="confirmLineAccountLink()">前往 LINE 完成綁定</button>'
