@@ -1696,3 +1696,73 @@ test('A failed reply releases the menu claim so a later redelivery can retry', a
   assert.equal(await memberEvent(f,event), undefined);
   assert.equal(f.fakeLine.sentReplies.length, 1);
 });
+
+test('Conversational FAQ routes all published topics and price groups, with human and privacy exceptions', () => {
+  const { command } = require('../line-member-menu');
+  const { topics, groups } = require('../line-member-faq');
+  const ask = text => command({type:'message', source:{type:'user',userId:'U'},replyToken:'t',message:{type:'text', text}});
+  const cases = {
+    human:['我想找真人客服','我要客訴，預約有問題','有人在嗎？'],
+    suitability:['孕婦可以做腳底按摩嗎','我受傷了，能預約嗎'],
+    late:['我會遲到五分鐘'], group:['兩位可以一起預約嗎','今晚六點兩位有空位嗎'],
+    vacancy:['今天還有位置嗎','現在有空嗎？','可以約明天下午嗎','想約晚上8點','現在還有空嗎'],
+    hours:['你好，請問最晚幾點可以預約？','幾點打烊','晚上十點還能約嗎'],
+    opening:['請問今天有營業嗎？','禮拜日有開嗎'], reminder:['會有到店提醒嗎'],
+    walkin:['能直接過去嗎','現場要等多久'], therapist:['可以指定師傅嗎','有女師傅嗎'],
+    multiple:['可以一次選兩個項目嗎','可以加鐘嗎'], book:['怎麼預約呢','我想預約'],
+    pending:['預約有成功嗎？','一直等待確認','預約後要等多久'],
+    cancel:['我要取消預約','如果預約要取消怎麼辦'], change:['請問怎麼改期','如果我想改期怎麼辦'],
+    register:['請問如何註冊','第一次預約要怎麼辦'],legacy:['舊會員還沒有手機怎麼登入'],
+    password:['我忘記密碼了'],login:['我登不進去','會員無法登入'],
+    bind:['LINE 要怎麼綁？','請問如何綁定會員'],optional:['一定要綁定嗎','不綁可以預約嗎'],
+    expired:['連結過期了','綁定連結打不開'],unbind:['要怎麼解除綁定','綁錯帳號'],
+    notices:['預約了但沒收到通知'],preferences:['可以關掉提醒嗎'],
+    coupon:['優惠券怎麼用','我有活動碼'],couponBack:['取消預約後優惠券會退回嗎'],
+    promotion:['早鳥優惠還有嗎'],parking:['附近有停車場嗎'],payment:['能用 LINE Pay 嗎','可以刷卡嗎']
+  };
+  assert.deepEqual(Object.keys(cases).sort(),Object.keys(topics).sort());
+  for (const [key, inputs] of Object.entries(cases)) for (const text of inputs) assert.equal(ask(text),'faq_'+key,text);
+  const serviceNames = {foot:'腳底按摩', oil:'全身油推', back:'全背', hands:'徒手', blade:'筋膜刀', bowl:'頌缽',
+    sound:'頌缽音波',ear:'採耳',candle:'耳燭',belly:'腹燭',half:'半身',scrape:'拔罐',head:'頭眼臉',big:'大腳缽',local:'局部',body:'全身'};
+  assert.deepEqual(Object.keys(serviceNames).sort(),Object.keys(groups).sort());
+  for (const [key,name] of Object.entries(serviceNames)) {
+    for (const text of ['請問'+name+'多少錢？',name+'有做多久',name+'的價格呢']) assert.equal(ask(text),'price_'+key,text);
+  }
+  for (const text of ['謝謝','我到囉','昨天服務很好','麻煩幫我改時間','我的地址是這裡','你太晚回我了','方便幫我改期嗎？','請幫我預約','我的密碼1234567','https://example.com/地址','今天還好嗎']) assert.equal(ask(text),undefined,text);
+  assert.equal(ask('您好，請問你們在哪裡？'),'store');
+  assert.equal(ask('你好！！'),'menu');
+  assert.equal(ask('LINE 綁定成功了嗎？'),'status');
+  assert.equal(ask('各種服務有哪些'),'prices');
+});
+
+test('FAQ cards and drill-down buttons use known actions, no customer lookup, no handoff, and no unsolicited push', async () => {
+  const f = buildFixture();
+  const menu = await memberEvent(f,'選單');
+  const postback = action => memberEvent(f, {type:'postback', postback:{data:action.data}});
+  const faq = await postback(memberActions(menu).find(a => a.label==='常見問題'));
+  assert.equal(faq.contents.type, 'carousel');
+  const actions = memberActions(faq).filter(a => a.data.startsWith('yqt:v1:faq_'));
+  assert.equal(actions.length,18);
+  for (const a of actions) assert.equal((await postback(a)).type, 'flex');
+  assert.equal(await postback({data:'yqt:v1:faq_constructor'}),undefined);
+  assert.equal(await memberEvent(f,'今天有空位嗎？',{source:{type:'group',groupId:'G'}}),undefined);
+  const availability = await memberEvent(f,'今天有位置嗎？');
+  assert.match(availability.altText,/查看可選時段/);
+  assert.doesNotMatch(availability.altText,/目前有空|預約成功/);
+  assert.equal([...f.db.records.keys()].some(k => k.startsWith('lineLinkSessions/')), false);
+  assert.equal(f.fakeLine.sentPushes.length,0);
+});
+
+test('Natural price questions filter the live catalog and fail closed on bad records', async () => {
+  const f = buildFixture();
+  const ref = f.db.collection('servicePrices').doc('current');
+  await ref.set({revision:1,overrides:{7:[{l:'40分',p:1234}]}});
+  const msg = JSON.stringify(await memberEvent(f,'你好，想問腳底按摩四十分鐘多少錢？'));
+  assert.match(msg,/腳底按摩/);
+  assert.match(msg,/1,234 元/);
+  assert.doesNotMatch(msg,/全背油推/);
+  await ref.set({revision:0});
+  const bad = await memberEvent(f,'腳底按摩怎麼收費？');
+  assert.match(bad.altText,/價目表暫時無法使用/);
+  assert.doesNotMatch(JSON.stringify(bad),/1234|CATALOG_INVALID/);
+});

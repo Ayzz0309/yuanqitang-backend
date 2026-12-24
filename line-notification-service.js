@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const axios = require('axios');
 const { command, createMemberMenu } = require('./line-member-menu');
+const { groups: priceGroups } = require('./line-member-faq');
 const { readCatalog } = require('./service-prices-api');
 const C = require('./booking-correction');
 const { createAuthSessionService } = require('./auth-session-service');
@@ -926,8 +927,15 @@ function createLineNotificationService({
     let fallback;
     let status = 'replied';
     try {
-      if (key === 'prices') {
-        card = cards.prices((await readCatalog(db)).services);
+      if (key === 'faq') {
+        card = cards.faqHome();
+      } else if (key.startsWith('faq_')) {
+        card = cards.answer(key.slice(4));
+      } else if (key === 'prices' || key.startsWith('price_')) {
+        const { services } = await readCatalog(db);
+        const ids = priceGroups[key.slice(6)];
+        const items = ids ? services.filter(s => ids.includes(s.id)) : services;
+        card = cards.prices(items.length ? items : services);
       } else if (key === 'menu' || key === 'bind' || key === 'status') {
         const binding = await memberBinding(userId);
         if (key === 'menu') card = cards.menu(!!binding);
@@ -943,7 +951,7 @@ function createLineNotificationService({
       }
     } catch {
       // Do not return a stale catalog or expose provider errors.
-      card = cards.unavailable(key);
+      card = cards.unavailable(key.startsWith('price_') ? 'prices' : key);
       status = 'unavailable';
     }
     await replyCard(event.replyToken, card, fallback);

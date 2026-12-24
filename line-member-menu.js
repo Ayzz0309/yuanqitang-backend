@@ -1,25 +1,33 @@
 'use strict';
 
-// Postbacks never include account data or a static binding URL. Only handle exact
-// commands in one-to-one chats so free-form conversations stay with the staff.
+const { question, topics } = require('./line-member-faq');
+
+// No personal data in postbacks. Unknown conversational text stays with staff.
 const PREFIX = 'yqt:v1:';
 const keywords = {
+  faq: ['常見問題', '問答', 'faq'],
   menu: ['選單', '主選單', '功能選單', '會員服務', '服務選單', '幫助', 'menu'],
   bind: ['綁定會員', '會員綁定', '綁定通知', '綁定', '重新取得連結'],
   status: ['綁定狀態', '查詢綁定', '通知設定', '查詢綁定狀態'],
   prices: ['價目表', '服務價目', '服務項目', '價格', '收費'],
-  store: ['門市資訊', '店家資訊', '營業時間', '地址', '交通', '電話', '聯絡門市', '人工客服'],
+  store: ['門市資訊', '店家資訊', '營業時間', '地址', '交通', '電話', '聯絡門市'],
   book: ['預約', '我要預約', '線上預約'],
   history: ['我的預約', '查詢預約', '預約查詢', '改期', '取消預約', '修改預約']
 };
+const postbacks = new Set([...Object.keys(keywords), ...Object.keys(topics).map(k => 'faq_' + k)]);
 const commands = new Map(Object.entries(keywords).flatMap(([key, words]) => words.map(w => [w, key])));
 function command(event) {
   if (event.source?.type !== 'user' || !event.source.userId || !event.replyToken || event.mode === 'standby') return;
   if (event.type === 'postback') {
-    return Object.keys(keywords).find(key => event.postback?.data === PREFIX + key);
+    const data = event.postback?.data;
+    if (typeof data === 'string' && data.startsWith(PREFIX)) {
+      const key = data.slice(PREFIX.length);
+      if (postbacks.has(key)) return key;
+    }
   }
   if (event.type === 'message' && event.message?.type === 'text') {
-    return commands.get(String(event.message.text || '').trim().toLowerCase());
+    const input = String(event.message.text || '');
+    return commands.get(input.trim().toLowerCase()) || question(input);
   }
 }
 
@@ -64,7 +72,7 @@ function createMemberMenu({ home, bookings, phone }) {
     const intro = bound ? '已綁定會員，可直接預約或查看預約紀錄。' : '綁定會員後，可在 LINE 收到預約通知。未綁定也能線上預約。';
     return card(title, intro + '\n下次輸入「選單」即可再開啟。',
       [button(bound ? book : bind, true), row(bound ? status : book, history),
-        row(post('價目表', 'prices'), store), row(bound ? call : status, post('改期與取消', 'history'))],
+        row(post('價目表', 'prices'), store), row(bound ? call : status, post('常見問題', 'faq'))],
       title + '｜輸入「選單」查看服務，也可輸入「綁定會員」、「預約」、「我的預約」、「價目表」或「門市資訊」。');
   }
   function handoff(url) {
@@ -89,6 +97,24 @@ function createMemberMenu({ home, bookings, phone }) {
     return card('查看或調整預約', '請登入「我的預約」查看可用操作。若無法修改，請致電門市。這則訊息不會更動或取消您的預約。',
       [button(history, true), row(call, back)]);
   }
+  function faqHome() {
+    const sections = [
+      ['預約與時間', [['怎麼預約', 'book'], ['查空位', 'vacancy'], ['指定師傅', 'therapist'], ['多人同行', 'group'], ['如何改期', 'change'], ['取消預約', 'cancel']]],
+      ['會員與通知', [['加入會員', 'register'], ['舊會員', 'legacy'], ['忘記密碼', 'password'], ['綁定教學', 'bind'], ['沒收到通知', 'notices'], ['調整通知', 'preferences']]],
+      ['優惠與到店', [['使用優惠券', 'coupon'], ['優惠活動', 'promotion'], ['預約時間', 'hours'], ['停車資訊', 'parking'], ['付款方式', 'payment'], ['聯絡店員', 'human']]]
+    ];
+    const contents = sections.map(([title, entries]) => {
+      const actions = entries.map(([label, key]) => post(label, 'faq_' + key));
+      return bubble(title, [label('點選想問的問題，左右滑動看其他分類。')],
+        [row(...actions.slice(0,2)), row(...actions.slice(2,4)), row(...actions.slice(4,6)), row(back)]);
+    });
+    return {type:'flex', altText:'元氣堂常見問題｜預約、會員綁定、優惠與到店資訊', contents:{type:'carousel',contents}};
+  }
+  function answer(key) {
+    const [title, text, action] = topics[key];
+    const primary = {book, history, bind, status, call, store}[action];
+    return card(title, text, [button(primary, true), row(primary === call ? store : call, back)]);
+  }
   function prices(services) {
     const pages = [];
     for (let start = 0; start < services.length; start += 5) {
@@ -98,16 +124,19 @@ function createMemberMenu({ home, bookings, phone }) {
           label(s.prices.map(p => p.l + ' ' + p.p.toLocaleString('en-US') + ' 元').join('  ／  '))
         ]
       }));
-      pages.push(bubble('服務價目   ' + (pages.length + 1) + ' / ' + Math.ceil(services.length / 5),
-        [...rows, label('左右滑動查看其他項目，價格以預約頁為準。', 'xs')], [button(book, true), row(store, back)]));
+      const multi = services.length > 5;
+      const title = multi ? '服務價目   ' + (pages.length + 1) + ' / ' + Math.ceil(services.length / 5) : '相關服務價目';
+      const note = (multi ? '左右滑動查看其他項目。' : '') + '價格以預約頁為準。';
+      pages.push(bubble(title, [...rows, label(note, 'xs')], [button(book, true), row(post('完整價目表','prices'), back)]));
     }
+    if (pages.length === 1) return { type:'flex', altText:'元氣堂｜相關服務價目，點開查看時間與費用', contents:pages[0] };
     return { type: 'flex', altText: '元氣堂｜服務價目表，左右滑動查看所有項目', contents: { type: 'carousel', contents: pages } };
   }
   function unavailable(key) {
     const feature = key === 'prices' ? '價目表' : '會員綁定';
     return card(feature + '暫時無法使用', '請稍後再試，或直接致電門市。', [button(post('再試一次', key), true), row(call, back)]);
   }
-  return { menu, handoff, binding, info, prices, unavailable };
+  return { menu, handoff, binding, info, prices, unavailable, faqHome, answer };
 }
 
 module.exports = { command, createMemberMenu };
