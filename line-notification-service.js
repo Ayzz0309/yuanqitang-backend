@@ -921,13 +921,34 @@ function createLineNotificationService({
     }
   }
 
+  // Best-effort, per-process cooldown. Retain no chat text or raw LINE IDs.
+  const guidance = new Map();
+  function chooseGuide(userId, key) {
+    const now = clock();
+    const id = sha256Hex('guide|' + userId);
+    const before = guidance.get(id);
+    const stage = before && before.until > now ? before.stage : 0;
+    if (key === 'clarify' && stage >= 2) return 'quiet';
+    const stageNext = key === 'faq_human' ? 2 : key === 'clarify' ? stage + 1 : 0;
+    guidance.delete(id);
+    if (stageNext) {
+      if (guidance.size >= 512) guidance.delete(guidance.keys().next().value);
+      guidance.set(id, { stage: stageNext, until: now + 5 * 60 * 1000 });
+    }
+    return key === 'clarify' && stage === 1 ? 'staff_help' : key;
+  }
+
   async function replyToMember(event, key) {
     const userId = event.source.userId;
+    key = chooseGuide(userId, key);
+    if (key === 'quiet') return 'left_for_staff';
     let card;
     let fallback;
     let status = 'replied';
     try {
-      if (key === 'faq') {
+      if (['test_ack', 'intro', 'clarify', 'staff_help'].includes(key)) {
+        card = cards.guide(key);
+      } else if (key === 'faq') {
         card = cards.faqHome();
       } else if (key.startsWith('faq_')) {
         card = cards.answer(key.slice(4));

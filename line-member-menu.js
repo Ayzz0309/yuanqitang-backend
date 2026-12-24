@@ -2,7 +2,7 @@
 
 const { question, topics } = require('./line-member-faq');
 
-// No personal data in postbacks. Unknown conversational text stays with staff.
+// Only explicitly whitelisted actions can be posted. No personal data in postbacks.
 const PREFIX = 'yqt:v1:';
 const keywords = {
   faq: ['常見問題', '問答', 'faq'],
@@ -97,9 +97,23 @@ function createMemberMenu({ home, bookings, phone }) {
     return card('查看或調整預約', '請登入「我的預約」查看可用操作。若無法修改，請致電門市。這則訊息不會更動或取消您的預約。',
       [button(history, true), row(call, back)]);
   }
+  function guide(key) {
+    if (key === 'staff_help') {
+      return card('這題請店員幫忙確認', '您可以直接把問題留在這裡，不用再換個說法問一次。若想馬上確認，請點下方按鈕打給門市。', [button(call, true), row(store, back)]);
+    }
+    const [title, prompt] = {
+      test_ack: ['有收到！', '這裡是元氣堂的自動小幫手。您可以直接問我「腳底按摩多少錢？」或「怎麼綁定會員？」也可以點下面的按鈕試試看。'],
+      intro: ['您好，我是元氣堂的自動小幫手', '想看服務價格、預約或綁定會員嗎？可以直接打字問我。空位和臨時安排請向店員確認。'],
+      clarify: ['這題我還不太確定', '您是想問空位、查價格，還是找店員呢？如果都不是，可以直接在這裡留言。急著確認的話，請打給門市。']
+    }[key];
+    return card(title, prompt, [
+      row(post('詢問空位', 'faq_vacancy'), post('查價目表', 'prices')),
+      row(book, bind), row(post('常見問題', 'faq'), call)
+    ]);
+  }
   function faqHome() {
     const sections = [
-      ['預約與時間', [['怎麼預約', 'book'], ['查空位', 'vacancy'], ['指定師傅', 'therapist'], ['多人同行', 'group'], ['如何改期', 'change'], ['取消預約', 'cancel']]],
+      ['預約與時間', [['怎麼預約', 'book'], ['詢問空位', 'vacancy'], ['指定師傅', 'therapist'], ['多人同行', 'group'], ['如何改期', 'change'], ['取消預約', 'cancel']]],
       ['會員與通知', [['加入會員', 'register'], ['舊會員', 'legacy'], ['忘記密碼', 'password'], ['綁定教學', 'bind'], ['沒收到通知', 'notices'], ['調整通知', 'preferences']]],
       ['優惠與到店', [['使用優惠券', 'coupon'], ['優惠活動', 'promotion'], ['預約時間', 'hours'], ['停車資訊', 'parking'], ['付款方式', 'payment'], ['聯絡店員', 'human']]]
     ];
@@ -136,7 +150,7 @@ function createMemberMenu({ home, bookings, phone }) {
     const feature = key === 'prices' ? '價目表' : '會員綁定';
     return card(feature + '暫時無法使用', '請稍後再試，或直接致電門市。', [button(post('再試一次', key), true), row(call, back)]);
   }
-  return { menu, handoff, binding, info, prices, unavailable, faqHome, answer };
+  return { guide, menu, handoff, binding, info, prices, unavailable, faqHome, answer };
 }
 
 module.exports = { command, createMemberMenu };

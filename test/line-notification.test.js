@@ -1705,8 +1705,8 @@ test('Conversational FAQ routes all published topics and price groups, with huma
     human:['我想找真人客服','我要客訴，預約有問題','有人在嗎？'],
     suitability:['孕婦可以做腳底按摩嗎','我受傷了，能預約嗎'],
     late:['我會遲到五分鐘'], group:['兩位可以一起預約嗎','今晚六點兩位有空位嗎'],
-    vacancy:['今天還有位置嗎','現在有空嗎？','可以約明天下午嗎','想約晚上8點','現在還有空嗎'],
-    hours:['你好，請問最晚幾點可以預約？','幾點打烊','晚上十點還能約嗎'],
+    vacancy:['晚上十點還能約嗎','今天還有位置嗎','現在有空嗎？','可以約明天下午嗎','想約晚上8點','現在還有空嗎'],
+    hours:['你好，請問最晚幾點可以預約？','幾點打烊','最晚幾點能預約'],
     opening:['請問今天有營業嗎？','禮拜日有開嗎'], reminder:['會有到店提醒嗎'],
     walkin:['能直接過去嗎','現場要等多久'], therapist:['可以指定師傅嗎','有女師傅嗎'],
     multiple:['可以一次選兩個項目嗎','可以加鐘嗎'], book:['怎麼預約呢','我想預約'],
@@ -1747,7 +1747,7 @@ test('FAQ cards and drill-down buttons use known actions, no customer lookup, no
   assert.equal(await postback({data:'yqt:v1:faq_constructor'}),undefined);
   assert.equal(await memberEvent(f,'今天有空位嗎？',{source:{type:'group',groupId:'G'}}),undefined);
   const availability = await memberEvent(f,'今天有位置嗎？');
-  assert.match(availability.altText,/查看可選時段/);
+  assert.match(availability.altText,/空位要由店員確認/);
   assert.doesNotMatch(availability.altText,/目前有空|預約成功/);
   assert.equal([...f.db.records.keys()].some(k => k.startsWith('lineLinkSessions/')), false);
   assert.equal(f.fakeLine.sentPushes.length,0);
@@ -1765,4 +1765,66 @@ test('Natural price questions filter the live catalog and fail closed on bad rec
   const bad = await memberEvent(f,'腳底按摩怎麼收費？');
   assert.match(bad.altText,/價目表暫時無法使用/);
   assert.doesNotMatch(JSON.stringify(bad),/1234|CATALOG_INVALID/);
+});
+
+test('Testing, introductions and natural prompts provide working options without sending an unsolicited push', async () => {
+  const f = buildFixture();
+  for (const input of ['測試', '測試一下！', '測試123', '你好 測試', 'ＴＥＳＴ', 'test 123', '試試看']) {
+    const card = await memberEvent(f,input);
+    assert.match(card.altText,/有收到/);
+    assert.match(card.altText,/自動小幫手/);
+    const actions = memberActions(card);
+    assert.ok(actions.some(a=>a.label==='詢問空位' && a.data==='yqt:v1:faq_vacancy'));
+    assert.ok(actions.some(a=>a.label==='致電門市' && a.uri.startsWith('tel:')));
+    assert.ok(actions.some(a=>a.label==='綁定會員' && a.data==='yqt:v1:bind'));
+  }
+  for (const input of ['在嗎？','請問一下','有人嗎','你會什麼','你是機器人嗎','你好 你能做什麼']) {
+    assert.match((await memberEvent(f,input)).altText,/自動小幫手/);
+  }
+  assert.equal((await memberEvent(f,'我想問價格')).contents.type,'carousel');
+  assert.equal(f.fakeLine.sentPushes.length,0);
+  assert.equal([...f.db.records.keys()].some(k=>k.startsWith('lineLinkSessions/')), false);
+});
+
+test('Specific availability and walk-in questions require staff confirmation without booking or disclosing slots', async () => {
+  const f = buildFixture();
+  for (const input of ['今天還有位置','今天還有位置嗎？','今天晚上7點有位嗎','現在可以過去嗎','今天可以約嗎','下午三點還有空嗎','今晚10點能約嗎','明天兩位可以一起嗎','現在有師傅嗎','我想查空位','請問還能預約嗎','詢問空位','師傅今天有上班嗎',{type:'postback',postback:{data:'yqt:v1:faq_vacancy'}}]) {
+    const card = await memberEvent(f,input);
+    assert.match(card.altText,/店員確認/,String(input));
+    assert.match(memberActions(card)[0].uri,/^tel:/);
+    assert.doesNotMatch(card.altText,/預約成功|目前有空|已保留|已轉交|沒位置|已額滿/);
+  }
+  assert.match((await memberEvent(f, '最晚可以幾點預約')).altText,/10:00/);
+  assert.equal(await memberEvent(f,'今天晚上7點，2位，腳底按摩60分鐘'),undefined);
+  assert.equal([...f.db.records.keys()].some(k=>k.startsWith('bookings/')),false);
+});
+
+test('Ambiguous requests offer choices then leave room for staff, separately by chat and with expiry', async () => {
+  const f=buildFixture();
+  const other={source:{type:'user',userId:'U_LINE_B'}};
+  const first=await memberEvent(f,'請問可以帶小狗嗎？');
+  assert.match(first.altText,/還不太確定/);
+  assert.doesNotMatch(JSON.stringify(first),/小狗|U_LINE/);
+  assert.match((await memberEvent(f,'不是這個意思')).altText,/店員幫忙確認/);
+  assert.equal(await memberEvent(f,'那能帶寵物嗎？'),undefined);
+  assert.match((await memberEvent(f,'有包廂嗎',other)).altText,/還不太確定/);
+  assert.match((await memberEvent(f,'今天還有位置嗎')).altText,/店員確認/);
+  assert.match((await memberEvent(f,'能帶外食嗎')).altText,/還不太確定/);
+  f.setNow(f.clock()+301000);
+  assert.match((await memberEvent(f,'請問有淋浴間嗎？')).altText,/還不太確定/);
+  assert.match((await memberEvent(f,'想找真人')).altText,/直接在這裡留下問題/);
+  assert.equal(await memberEvent(f,'可以帶寵物嗎？'),undefined);
+  assert.equal((await memberEvent(f,'價目表')).contents.type,'carousel');
+  assert.doesNotMatch(JSON.stringify([...f.db.records.values()]),/小狗|寵物|淋浴間/);
+});
+
+test('New prompts ignore private details, groups and ordinary handoff conversation', async () => {
+  const f=buildFixture();
+  for(const input of ['謝謝！','我到了','我在門口','好喔','請問 0912-345-678 能查嗎？','我的密碼是什麼？','請問我的帳號是什麼？','方便幫我改期嗎？']) {
+    assert.equal(await memberEvent(f,input),undefined,input);
+  }
+  for(const input of ['測試','有包廂嗎？','今天還有位置嗎？']) {
+    assert.equal(await memberEvent(f,input,{source:{type:'group',groupId:'G',userId:'U'}}),undefined);
+    assert.equal(await memberEvent(f,input,{mode:'standby'}),undefined);
+  }
 });
